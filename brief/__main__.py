@@ -14,7 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import config, external, feeds, job, notify, render, scheduler, server, weekly
+from . import config, external, feeds, job, notify, render, saved, scheduler, server, weekly
 from .model import Brief, digest
 from .store import Store
 
@@ -78,9 +78,13 @@ def _parser() -> argparse.ArgumentParser:
     check = sub.add_parser("check-sources", help="validate all configured feeds and report counts without mutating state")
     check.add_argument("--json", action="store_true", help="report per-outlet counts and errors as JSON")
 
-    export = sub.add_parser("export", help="export a brief as Obsidian-friendly Markdown with YAML frontmatter")
+    export = sub.add_parser("export", help="export a brief or reading list as Obsidian-friendly Markdown with YAML frontmatter")
     export.add_argument("--date", type=_day, metavar="YYYY-MM-DD", help="the day to export; the latest brief by default")
     export.add_argument("--markdown", action="store_true", help="print as Markdown with YAML frontmatter")
+    export.add_argument("--obsidian", metavar="DIR", help="write deterministic Obsidian vault notes into DIR")
+    export.add_argument("--saved-only", action="store_true", help="with --obsidian, export only the saved reading list")
+
+    saved.register_cli(sub)
 
     sample = sub.add_parser("sample", help="render samples/sample-brief.json to a file, with no network")
     sample.add_argument("--out", default="sample.html")
@@ -135,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         return _export(cfg, store, args)
     if args.cmd in weekly.COMMANDS:
         return weekly.dispatch(cfg, store, args)
+    if args.cmd == "saved":
+        return saved.cli_saved(cfg, args)
     return _serve(cfg, store)
 
 
@@ -371,6 +377,8 @@ def format_markdown(brief: Brief, tz: ZoneInfo, brief_url: str = "") -> str:
 
 
 def _export(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
+    if args.obsidian:
+        return saved.cli_export_obsidian(cfg, store, args)
     brief = store.load(args.date) if args.date else store.latest()
     if brief is None:
         print(f"No brief for {args.date}." if args.date else "No brief yet.", file=sys.stderr)

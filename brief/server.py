@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import render, syndication, weekly
+from . import render, saved, syndication, weekly
 from .config import Config
 from .index import SearchHit, TopicEntry, TopicSummary, slugify
 from .model import Brief, digest
@@ -87,13 +87,14 @@ _EXTRA_CSS = """
 def script_hashes(tweaks: bool = False) -> list[str]:
     """Compute CSP SHA-256 hashes dynamically from render.py's shell and script constants."""
     fragments: list[str] = [render._page("", "", tweaks)]
-    for name, value in sorted(vars(render).items()):
-        if not isinstance(value, str):
-            continue
-        if not tweaks and name == "TWEAKS":
-            continue
-        if "<script" in value.lower():
-            fragments.append(value)
+    for mod in (render, saved):
+        for name, value in sorted(vars(mod).items()):
+            if not isinstance(value, str):
+                continue
+            if mod is render and not tweaks and name == "TWEAKS":
+                continue
+            if "<script" in value.lower():
+                fragments.append(value)
     seen: set[str] = set()
     hashes: list[str] = []
     for frag in fragments:
@@ -118,6 +119,7 @@ def build_csp(tweaks: bool = False) -> str:
         "font-src https://fonts.gstatic.com; "
         f"script-src {hashes}; "
         "img-src 'self' data:; "
+        "connect-src 'self'; "
         "base-uri 'none'; "
         "form-action 'self'; "
         "frame-ancestors 'none'"
@@ -351,6 +353,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
     static_cache = _load_static_cache()
     csp_header = build_csp(cfg.tweaks)
     not_found_html = _not_found_page(cfg.tweaks).encode("utf-8")
+    saved_store = saved.SavedStore(store.root)
 
     # Sync the SQLite FTS5 sidecar index once on server startup.
     try:
@@ -383,6 +386,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             cache: str = "no-cache",
             etag: str | None = None,
             precompressed: bytes | None = None,
+            close_conn: bool = False,
         ) -> None:
             data = body.encode("utf-8") if isinstance(body, str) else body
             compressible = _is_compressible(ctype)
@@ -407,10 +411,14 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 payload = data
 
             self._sent = True
+            if close_conn:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", cache)
+            if close_conn:
+                self.send_header("Connection", "close")
             if tag:
                 self.send_header("ETag", tag)
             if compressible:
@@ -421,6 +429,25 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(payload)
+
+        def _drain_small_body(self) -> None:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return
+            try:
+                remaining = int(raw_len.strip())
+            except ValueError:
+                return
+            if not 0 < remaining <= 65536:
+                return
+            try:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 8192))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
 
         def _not_found(self) -> None:
             self._send(HTTPStatus.NOT_FOUND, not_found_html, cache="no-store")
@@ -501,6 +528,12 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     self._send(HTTPStatus.OK, json.dumps(payload, ensure_ascii=False), "application/json")
                 return
 
+            saved_resp = saved.dispatch_get(path, parsed.query, saved_store, cfg.tweaks)
+            if saved_resp is not None:
+                status, body, ctype, cache = saved_resp
+                self._send(status, body, ctype, cache=cache)
+                return
+
             if path.startswith("/api/"):
                 self._send(HTTPStatus.NOT_FOUND, json.dumps({"error": "not found"}), "application/json", cache="no-store")
                 return
@@ -577,6 +610,49 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
 
         def do_HEAD(self) -> None:  # noqa: N802
             self.do_GET()
+
+        def _handle_mutation(self, method: str) -> None:
+            self._sent = False
+            try:
+                parsed = urlsplit(self.path)
+                path = parsed.path.rstrip("/") or "/"
+                resp = saved.dispatch_mutation(method, path, self.headers, self.rfile, cfg, saved_store)
+                if resp is None:
+                    self._drain_small_body()
+                    status = HTTPStatus.NOT_FOUND if path.startswith("/api/") else HTTPStatus.METHOD_NOT_ALLOWED
+                    err = "not found" if status == HTTPStatus.NOT_FOUND else "method not allowed"
+                    self._send(status, json.dumps({"error": err}), "application/json", cache="no-store", close_conn=True)
+                    return
+                status, body, ctype, cache, close_conn = resp
+                if close_conn:
+                    self._drain_small_body()
+                self._send(status, body, ctype, cache=cache, close_conn=close_conn)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except Exception:
+                log.exception("Unhandled error handling %s %s", method, self.path)
+                if self._sent:
+                    self.close_connection = True
+                    return
+                try:
+                    self._send(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        json.dumps({"error": "internal server error"}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                    )
+                except Exception:
+                    self.close_connection = True
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._handle_mutation("POST")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._handle_mutation("DELETE")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._handle_mutation("PATCH")
 
         def do_GET(self) -> None:  # noqa: N802
             self._sent = False

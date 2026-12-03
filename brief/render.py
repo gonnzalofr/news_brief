@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from html import escape
+import json
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -102,6 +103,23 @@ a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outli
 .impact button + button {{ border-left: 1px solid var(--line); }}
 .impact button[aria-pressed="true"] {{ color: var(--ink); background: var(--surface); }}
 .impact button:hover {{ color: var(--ink); }}
+.bar-tools {{ display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }}
+.bar-tools .impact {{ margin-left: 0; }}
+.copy-md-btn {{ font: 500 var(--theme-size)/1 var(--font-body); letter-spacing: 0.1em; font-variant-caps: all-small-caps;
+  color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px;
+  padding: 6px 10px; min-height: 28px; cursor: pointer; }}
+.copy-md-btn[hidden] {{ display: none; }}
+.copy-md-btn:hover {{ color: var(--ink); border-color: var(--ink); }}
+.copy-md-btn[data-copied="true"] {{ color: var(--accent); border-color: var(--accent); background: var(--surface); }}
+.save-btn {{ display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0;
+  font: 500 calc(var(--s-meta) - 2px)/1.2 var(--font-body); letter-spacing: 0.08em; font-variant-caps: all-small-caps;
+  color: var(--muted); cursor: pointer; vertical-align: baseline; }}
+.save-btn[hidden] {{ display: none; }}
+.save-btn svg {{ width: 11px; height: 13px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.5; }}
+.save-btn:hover {{ color: var(--accent); }}
+.save-btn[aria-pressed="true"] {{ color: var(--accent); }}
+.save-btn[aria-pressed="true"] svg {{ fill: currentColor; }}
+.sub .save-btn {{ margin-left: 8px; }}
 
 .filter-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
   margin-bottom: calc(var(--section) * 0.48); font-size: var(--s-meta); color: var(--muted); }}
@@ -227,7 +245,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   .rel {{ align-items: center; row-gap: 0; }}
   .see a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 2px; }}
   .foot nav a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 6px; }}
-  .jump a, .impact button, .pill, .topic {{ display: inline-flex; align-items: center; min-height: 40px; }}
+  .jump a, .impact button, .pill, .topic, .copy-md-btn, .save-btn {{ display: inline-flex; align-items: center; min-height: 40px; }}
   .mark {{ min-width: 40px; min-height: 40px; margin-left: -12px; }}
   .lead .top .mark {{ margin-left: auto; margin-right: -12px; }}
 }}
@@ -244,7 +262,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   }}
   body {{ background: #ffffff !important; color: #111111 !important; padding: 0; font-size: 11pt; line-height: 1.45; }}
   .sheet {{ max-width: none; padding-block: 0; }}
-  .theme, .skip, .bar, .filter-bar, .filter-empty, .mark, .tw, .foot nav, .notice details {{ display: none !important; }}
+  .theme, .skip, .bar, .filter-bar, .filter-empty, .mark, .save-btn, .copy-md-btn, .tw, .foot nav, .notice details {{ display: none !important; }}
   .plate {{ margin-bottom: 24pt; }}
   .lead, .item, .sub li, .plate {{ break-inside: avoid; page-break-inside: avoid; }}
   .sub h2 {{ break-after: avoid; page-break-after: avoid; }}
@@ -413,7 +431,35 @@ def _also(s: Story) -> str:
     )
 
 
-def _rel(i: int, stories: list[Story], links: list[list[int]], prefix: str = "") -> str:
+_BOOKMARK_SVG = '<svg viewBox="0 0 12 14" aria-hidden="true"><path d="M2 1.25h8v11.5L6 9.9 2 12.75z"/></svg>'
+
+
+def _save_btn(
+    item_id: str,
+    url: object,
+    headline: str,
+    summary: str,
+    source: str,
+    via: str,
+    brief_date: str,
+    kind: str,
+    topics: list[str],
+) -> str:
+    href = safe_url(url)
+    if not href:
+        return ""
+    topics_json = json.dumps(list(topics), ensure_ascii=False)
+    return (
+        '<button type="button" class="save-btn" hidden data-save-btn'
+        f' data-id="{e(item_id)}" data-url="{e(href)}" data-headline="{e(headline)}"'
+        f' data-summary="{e(summary)}" data-source="{e(source)}" data-via="{e(via)}"'
+        f' data-brief-date="{e(brief_date)}" data-kind="{e(kind)}" data-topics="{e(topics_json)}"'
+        f' aria-pressed="false" aria-label="Save: {e(headline)}">'
+        f"{_BOOKMARK_SVG}<span>Save</span></button>"
+    )
+
+
+def _rel(i: int, stories: list[Story], links: list[list[int]], prefix: str = "", suffix: str = "") -> str:
     s = stories[i]
     parts = [prefix] if prefix else []
     if s.topics:
@@ -430,6 +476,8 @@ def _rel(i: int, stories: list[Story], links: list[list[int]], prefix: str = "")
     also_html = _also(s)
     if also_html:
         parts.append(f'<span class="see">Also reported by {also_html}</span>')
+    if suffix:
+        parts.append(suffix)
     return f'<div class="rel">{"".join(parts)}</div>' if parts else ""
 
 
@@ -571,6 +619,158 @@ READER_JS = """
 </script>
 """
 
+# Synced reading list bookmark toggles and 1-click Obsidian Markdown copy on brief pages.
+SAVE_JS = """
+<script>
+(() => {
+  const main = document.querySelector("[data-brief-date]");
+  if (!main) return;
+  const bar = main.querySelector(".bar");
+  const copyBtn = main.querySelector("[data-copy-brief-md]");
+  const saveBtns = [...main.querySelectorAll("[data-save-btn]")];
+
+  const copyText = async text => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  };
+
+  const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const escMd = s => String(s || "").replace(/[\\r\\n]+/g, " ").replace(/\\[/g, "\\\\[").replace(/\\]/g, "\\\\]");
+
+  if (copyBtn) {
+    if (bar) bar.hidden = false;
+    copyBtn.hidden = false;
+    copyBtn.addEventListener("click", async () => {
+      const day = main.dataset.briefDate || "";
+      const topicSet = [];
+      const storyLines = [];
+      const readLines = [];
+      let n = 0;
+      for (const b of saveBtns) {
+        const kind = b.dataset.kind || "story";
+        const headline = b.dataset.headline || "";
+        const url = b.dataset.url || "";
+        const summary = b.dataset.summary || "";
+        const label = b.dataset.via || b.dataset.source || "";
+        let topics = [];
+        try { topics = JSON.parse(b.dataset.topics || "[]"); } catch (e) {}
+        for (const t of topics) {
+          const sl = slug(t);
+          if (sl && !topicSet.includes(sl)) topicSet.push(sl);
+        }
+        if (kind === "story") {
+          n++;
+          let block = "### " + n + ". [" + escMd(headline) + "](" + url + ")" + (label ? " — " + label : "");
+          if (summary) block += "\\n\\n" + summary;
+          storyLines.push(block);
+        } else if (kind === "read") {
+          readLines.push("- **[" + escMd(headline) + "](" + url + ")**" + (label ? " (" + label + ")" : "") + (summary ? " — " + summary : ""));
+        }
+      }
+      const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const dp = day.split("-");
+      const niceDate = dp.length === 3 && MONTHS[Number(dp[1]) - 1] ? (Number(dp[2]) + " " + MONTHS[Number(dp[1]) - 1] + " " + dp[0]) : day;
+      const parts = [
+        "---\\ntitle: " + JSON.stringify("Morning Brief — " + niceDate) + "\\ntype: reference\\nstatus: active\\ntopic: [" + topicSet.join(", ") + "]\\ndate: " + day + "\\nsource: news-brief\\n---",
+        "# Morning Brief — " + niceDate,
+      ];
+      if (storyLines.length) parts.push("## Stories\\n\\n" + storyLines.join("\\n\\n"));
+      if (readLines.length) parts.push("## For later\\n\\n" + readLines.join("\\n"));
+      try {
+        await copyText(parts.join("\\n\\n") + "\\n");
+        const prev = copyBtn.dataset.origLabel || copyBtn.textContent;
+        copyBtn.dataset.origLabel = prev;
+        copyBtn.textContent = "Copied";
+        copyBtn.dataset.copied = "true";
+        window.setTimeout(() => { copyBtn.textContent = prev; delete copyBtn.dataset.copied; }, 1800);
+      } catch (e) {}
+    });
+  }
+
+  if (!saveBtns.length || !(location.protocol === "http:" || location.protocol === "https:")) return;
+  const setState = (btn, savedId) => {
+    const on = Boolean(savedId);
+    btn.setAttribute("aria-pressed", String(on));
+    const span = btn.querySelector("span");
+    if (span) span.textContent = on ? "Saved" : "Save";
+    const headline = btn.dataset.headline || "";
+    btn.setAttribute("aria-label", (on ? "Remove from saved: " : "Save: ") + headline);
+    if (on) btn.dataset.savedId = savedId; else delete btn.dataset.savedId;
+  };
+
+  fetch("/api/saved?status=active", {credentials: "same-origin", headers: {Accept: "application/json"}})
+    .then(r => r.ok ? r.json() : null)
+    .then(data => {
+      if (!data || !Array.isArray(data.items)) return;
+      const byUrl = new Map(), byId = new Map();
+      for (const it of data.items) {
+        if (it && it.url) byUrl.set(it.url, it.id);
+        if (it && it.id) byId.set(it.id, it.id);
+      }
+      for (const btn of saveBtns) {
+        const match = byUrl.get(btn.dataset.url || "") || byId.get(btn.dataset.id || "") || "";
+        setState(btn, match);
+        btn.hidden = false;
+      }
+    })
+    .catch(() => {});
+
+  main.addEventListener("click", async ev => {
+    const btn = ev.target.closest("[data-save-btn]");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      if (btn.getAttribute("aria-pressed") === "true" && btn.dataset.savedId) {
+        const res = await fetch("/api/saved/" + encodeURIComponent(btn.dataset.savedId), {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: {Accept: "application/json"},
+        });
+        if (res.ok || res.status === 404) setState(btn, "");
+      } else {
+        let topics = [];
+        try { topics = JSON.parse(btn.dataset.topics || "[]"); } catch (e) {}
+        const res = await fetch("/api/saved", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json", Accept: "application/json"},
+          body: JSON.stringify({
+            id: btn.dataset.id || "",
+            url: btn.dataset.url || "",
+            headline: btn.dataset.headline || "",
+            summary: btn.dataset.summary || "",
+            source: btn.dataset.source || "",
+            via: btn.dataset.via || "",
+            brief_date: btn.dataset.briefDate || "",
+            kind: btn.dataset.kind || "story",
+            topics,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.item && data.item.id) setState(btn, data.item.id);
+        }
+      }
+    } catch (e) {
+    } finally {
+      btn.disabled = false;
+    }
+  });
+})();
+</script>
+"""
+
 
 def _page(title: str, body: str, tweaks: bool) -> str:
     fonts = f'<link rel="stylesheet" href="{FONTS_URL}">' + (f'<link rel="stylesheet" href="{TWEAK_FONTS_URL}">' if tweaks else "")
@@ -632,7 +832,7 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
         jumps.append('<a href="#later">For later</a>')
 
     controls = ""
-    if len(jumps) > 1 or weighed:
+    if len(jumps) > 1 or weighed or stories or b.reads:
         jump_html = (
             '<nav class="jump" aria-label="Sections">'
             + '<span class="sep" aria-hidden="true">·</span>'.join(jumps)
@@ -648,8 +848,9 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
             if weighed
             else ""
         )
+        copy_html = '<button type="button" class="copy-md-btn" data-copy-brief-md hidden>Copy as Markdown</button>'
         bar_hidden = " hidden" if not jump_html else ""
-        controls += f'<div class="bar"{bar_hidden}>{jump_html}{impact_html}</div>'
+        controls += f'<div class="bar"{bar_hidden}>{jump_html}<div class="bar-tools">{impact_html}{copy_html}</div></div>'
     if stories:
         controls += (
             '<div class="filter-bar" hidden>'
@@ -663,24 +864,26 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
         lead = stories[0]
         meta = ", ".join(x for x in (lead.topics[0] if lead.topics else "", lead.place) if x)
         meta = f"{e(meta)} · " if meta else ""
+        lead_save = _save_btn(lead.id, lead.url, lead.headline, lead.summary, lead.source, lead.via, b.date, "story", lead.topics)
         body += (
             f'<article class="lead" id="s1" data-story data-weight="{lead.weight}">'
             f'<div class="top">{meter(lead.weight, True)}'
             f'<span class="meta">{meta}{_time(lead.published, tz, "when")}</span>'
             f'{src(lead.label, lead.access)}{_read_box(lead)}</div>'
             f'<h2>{_ext_link(lead.url, lead.headline)}</h2>'
-            f"<p>{e(lead.summary)}</p>{_rel(0, stories, links)}</article>"
+            f"<p>{e(lead.summary)}</p>{_rel(0, stories, links, suffix=lead_save)}</article>"
         )
         rows = []
         for i, s in enumerate(stories[1:], 1):
             when_html = _time(s.published, tz)
             where = f"{e(s.place)} · {when_html}" if s.place else when_html
+            story_save = _save_btn(s.id, s.url, s.headline, s.summary, s.source, s.via, b.date, "story", s.topics)
             rows.append(
                 f'<article class="item" id="s{i + 1}" data-story data-weight="{s.weight}">'
                 f'<div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}{_read_box(s)}</div>'
                 f'<div><h3>{_ext_link(s.url, s.headline)}{src(s.label, s.access)}</h3>'
                 + (f"<p>{e(s.summary)}</p>" if s.summary else "")
-                + f'{_rel(i, stories, links, prefix=f"<span class=\"when\">{where}</span>")}</div></article>'
+                + f'{_rel(i, stories, links, prefix=f"<span class=\"when\">{where}</span>", suffix=story_save)}</div></article>'
             )
         if rows:
             body += f'<div class="idx" id="stories">{"".join(rows)}</div>'
@@ -699,7 +902,8 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
         body += f'<section class="sub" id="also"><h2>Also</h2><ul>{lis}</ul></section>'
     if b.reads:
         lis = "".join(
-            f'<li>{_ext_link(r.url, r.headline)}{src(r.label, r.access)} <span class="w">{e(r.note)}</span></li>'
+            f'<li>{_ext_link(r.url, r.headline)}{src(r.label, r.access)} <span class="w">{e(r.note)}</span>'
+            f'{_save_btn(r.id, r.url, r.headline, r.note, r.source, r.via, b.date, "read", [])}</li>'
             for r in b.reads
         )
         body += f'<section class="sub" id="later"><h2>{"For the weekend" if weekend else "For later"}</h2><ul>{lis}</ul></section>'
@@ -710,6 +914,7 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
     if prev_date:
         nav.append(f'<a href="/{e(prev_date)}">‹ {e(date.fromisoformat(prev_date).strftime("%A %d %b"))}</a>')
     nav.append('<a href="/archive">All briefs</a>')
+    nav.append('<a href="/saved">Saved</a>')
     if next_date:
         nav.append(f'<a href="/{e(next_date)}">{e(date.fromisoformat(next_date).strftime("%A %d %b"))} ›</a>')
     foot = (
@@ -719,7 +924,7 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
     )
     page_body = (
         f'<main class="sheet" id="content" data-brief-date="{e(b.date)}">'
-        f"{plate}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}"
+        f"{plate}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}{SAVE_JS if (stories or b.reads) else ''}"
     )
     return _page(f"Morning Brief, {day.strftime('%a %d %b')}", page_body, tweaks)
 
@@ -734,6 +939,6 @@ def archive_page(entries: list[tuple[str, str, int]], tweaks: bool = False) -> s
     body = (
         '<main class="sheet archive" id="content"><header class="plate"><div class="k">All</div><h1 class="n">Briefs</h1></header>'
         + (f"<ol>{lis}</ol>" if lis else '<p class="empty">No briefs yet. The first one arrives at the next run.</p>')
-        + '<footer class="foot"><nav aria-label="Brief navigation"><a href="/">Latest brief</a></nav></footer></main>'
+        + '<footer class="foot"><nav aria-label="Brief navigation"><a href="/">Latest brief</a><a href="/saved">Saved</a></nav></footer></main>'
     )
     return _page("Morning Brief archive", body, tweaks)
