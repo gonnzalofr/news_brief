@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import render, syndication
+from . import render, syndication, weekly
 from .config import Config
 from .index import SearchHit, TopicEntry, TopicSummary, slugify
 from .model import Brief, digest
@@ -246,7 +246,7 @@ def _search_page(query: str, hits: list[SearchHit], top_topics: list[TopicSummar
         f"{form}{content}"
         '<footer class="foot"><nav>'
         '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/topics">Topics</a><a href="/feed.xml">Atom</a>'
+        '<a href="/weekly">Weekly</a><a href="/topics">Topics</a><a href="/feed.xml">Atom</a>'
         "</nav></footer></main>"
     )
     title = f"Search: {query} · Morning Brief" if query else "Search · Morning Brief"
@@ -276,7 +276,7 @@ def _topics_page(topics: list[TopicSummary], tweaks: bool) -> str:
         f"{content}"
         '<footer class="foot"><nav>'
         '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/search">Search</a><a href="/feed.xml">Atom</a>'
+        '<a href="/weekly">Weekly</a><a href="/search">Search</a><a href="/feed.xml">Atom</a>'
         "</nav></footer></main>"
     )
     return render._page("Topics · Morning Brief", body, tweaks)
@@ -314,7 +314,7 @@ def _topic_page(slug: str, entries: list[TopicEntry], tweaks: bool) -> str:
         f'<div class="idx">{"".join(rows)}</div>'
         '<footer class="foot"><nav>'
         '<a href="/topics">All topics</a><a href="/search">Search</a>'
-        '<a href="/archive">All briefs</a><a href="/">Latest brief</a>'
+        '<a href="/weekly">Weekly</a><a href="/archive">All briefs</a><a href="/">Latest brief</a>'
         "</nav></footer></main>"
     )
     return render._page(f"{name} · Morning Brief", body, tweaks)
@@ -327,7 +327,7 @@ def _not_found_page(tweaks: bool) -> str:
         '<p class="empty">Nothing at this address.</p>'
         '<footer class="foot"><nav>'
         '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/search">Search</a><a href="/topics">Topics</a>'
+        '<a href="/weekly">Weekly</a><a href="/search">Search</a><a href="/topics">Topics</a>'
         "</nav></footer></main>"
     )
     return render._page("Not found · Morning Brief", body, tweaks)
@@ -432,7 +432,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 return
             all_dates = store.index.dates() if dates is None else dates
             prev, nxt = store.neighbours(day, dates=all_dates)
-            self._send(HTTPStatus.OK, render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks))
+            self._send(HTTPStatus.OK, weekly.with_footer_link(render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks)))
 
         def _recent_briefs(self, limit: int = syndication.DEFAULT_FEED_LIMIT) -> list[Brief]:
             out: list[Brief] = []
@@ -492,6 +492,15 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     )
                 return
 
+            if path == "/api/weekly/latest.json" or (path.startswith("/api/weekly/") and path.endswith(".json")):
+                target = None if path == "/api/weekly/latest.json" else unquote(path[len("/api/weekly/") : -len(".json")])
+                payload = weekly.api_payload(store, target, cfg.brief_url)
+                if payload is None:
+                    self._send(HTTPStatus.NOT_FOUND, json.dumps({"error": "weekly edition not found"}), "application/json", cache="no-store")
+                else:
+                    self._send(HTTPStatus.OK, json.dumps(payload, ensure_ascii=False), "application/json")
+                return
+
             if path.startswith("/api/"):
                 self._send(HTTPStatus.NOT_FOUND, json.dumps({"error": "not found"}), "application/json", cache="no-store")
                 return
@@ -511,11 +520,11 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 if dates:
                     self._brief(dates[-1], dates=dates)
                 else:
-                    self._send(HTTPStatus.OK, render.archive_page([], cfg.tweaks))
+                    self._send(HTTPStatus.OK, weekly.with_footer_link(render.archive_page([], cfg.tweaks)))
                 return
 
             if path == "/archive":
-                self._send(HTTPStatus.OK, render.archive_page(store.archive_entries(), cfg.tweaks))
+                self._send(HTTPStatus.OK, weekly.with_footer_link(render.archive_page(store.archive_entries(), cfg.tweaks)))
                 return
 
             if path == "/search":
@@ -548,6 +557,15 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     self._not_found()
                     return
                 self._send(HTTPStatus.OK, _topic_page(slug, entries, cfg.tweaks))
+                return
+
+            if path == "/weekly" or path.startswith("/weekly/"):
+                target = None if path == "/weekly" else unquote(path[len("/weekly/") :])
+                page = weekly.render_route(store, cfg.tz, target, cfg.tweaks)
+                if page is None:
+                    self._not_found()
+                else:
+                    self._send(HTTPStatus.OK, page)
                 return
 
             day = path.lstrip("/")

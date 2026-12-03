@@ -14,7 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import config, external, feeds, job, notify, render, scheduler, server
+from . import config, external, feeds, job, notify, render, scheduler, server, weekly
 from .model import Brief, digest
 from .store import Store
 
@@ -85,6 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     sample = sub.add_parser("sample", help="render samples/sample-brief.json to a file, with no network")
     sample.add_argument("--out", default="sample.html")
     sample.add_argument("--tweaks", action="store_true", help="include the tweaks bar")
+    weekly.add_subcommands(sub)
     return parser
 
 
@@ -132,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
         return _latest(cfg, store, args)
     if args.cmd == "export":
         return _export(cfg, store, args)
+    if args.cmd in weekly.COMMANDS:
+        return weekly.dispatch(cfg, store, args)
     return _serve(cfg, store)
 
 
