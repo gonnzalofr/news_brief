@@ -1,7 +1,15 @@
+import gzip
+import socket
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import zlib
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from brief import config, feeds
 from brief.config import Source
@@ -58,6 +66,91 @@ class ParseTest(unittest.TestCase):
         start = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc)
         end = datetime(2026, 11, 21, 18, 7, 2, tzinfo=timezone.utc)
         self.assertEqual([a.title for a in feeds.in_window(items, start, end)], ["Ministers agree ‘a deal’ on grain"])
+
+    def test_user_agent_is_derived_from_version_file(self):
+        version = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(f"news-brief/{version}", feeds.USER_AGENT)
+        self.assertNotIn("news-brief/0.3 ", feeds.USER_AGENT)
+
+    def test_clean_strips_double_escaped_html_tags(self):
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Test</title>
+        <item><title>Double &amp;lt;b&amp;gt;escaped&amp;lt;/b&amp;gt; title</title>
+        <link>https://news.example/story/1</link>
+        <description>&amp;lt;p&amp;gt;First &amp;lt;em&amp;gt;line&amp;lt;/em&amp;gt; &amp;amp;amp; second.&amp;lt;/p&amp;gt;</description>
+        <pubDate>Sat, 21 Nov 2026 18:07:02 GMT</pubDate></item>
+        </channel></rss>"""
+        (a,) = feeds.parse_feed(xml, "world", "News")
+        self.assertEqual(a.title, "Double escaped title")
+        self.assertEqual(a.standfirst, "First line & second.")
+        self.assertNotIn("<p>", a.standfirst)
+        self.assertEqual(feeds._clean("1 &lt; 2 and 3 &gt; 1"), "1 < 2 and 3 > 1")
+
+    def test_article_id_strips_only_tracking_params_and_keeps_cms_ids(self):
+        kept_uid, kept_url = feeds.article_id(
+            "https://cms.example/article?p=123&utm_source=rss&fbclid=xyz&gclid=1&syn-abc=1&at_medium=RSS&ocid=ms&ref=home&mc_cid=9#top"
+        )
+        self.assertEqual((kept_uid, kept_url), ("https://cms.example/article?p=123",) * 2)
+        multi_uid, multi_url = feeds.article_id("https://cms.example/read?id=456&page=2&utm_campaign=daily")
+        self.assertEqual((multi_uid, multi_url), ("https://cms.example/read?id=456&page=2",) * 2)
+        # Non-FT domain ending in "ft.com" must not be rewritten as FT.
+        non_ft = "https://notft.com/content/11111111-1111-1111-1111-111111111111?id=456"
+        self.assertEqual(feeds.article_id(non_ft), (non_ft, non_ft))
+
+    def test_atom_falls_back_to_content_when_summary_is_missing_or_empty(self):
+        atom = b"""<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Blog</title>
+        <entry><title>No summary</title>
+        <link rel="alternate" href="https://blog.example/1?id=10"/>
+        <content type="html">&lt;p&gt;Full &lt;b&gt;content&lt;/b&gt; text&lt;/p&gt;</content>
+        <published>2026-11-21T12:00:00Z</published></entry>
+        <entry><title>Empty summary</title>
+        <link rel="alternate" href="https://blog.example/2"/>
+        <summary type="html">&lt;br/&gt;   </summary>
+        <content type="html">&lt;p&gt;Fallback body&lt;/p&gt;</content>
+        <published>2026-11-21T11:00:00Z</published></entry>
+        <entry><title>Has summary</title>
+        <link rel="alternate" href="https://blog.example/3"/>
+        <summary>Short summary</summary>
+        <content>Longer content ignored when summary exists</content>
+        <published>2026-11-21T10:00:00Z</published></entry>
+        </feed>"""
+        items = feeds.parse_feed(atom, "all", "Blog")
+        by_title = {a.title: a for a in items}
+        self.assertEqual(by_title["No summary"].standfirst, "Full content text")
+        self.assertEqual(by_title["No summary"].url, "https://blog.example/1?id=10")
+        self.assertEqual(by_title["Empty summary"].standfirst, "Fallback body")
+        self.assertEqual(by_title["Has summary"].standfirst, "Short summary")
+
+    def test_merge_preserves_richer_standfirst_across_feeds(self):
+        t = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+        short = feeds.Article("id-1", "https://news.example/1", "Title", "Brief.", t, ["world"], "News", feeds.FREE)
+        rich = feeds.Article("id-1", "https://news.example/1", "Title", "Much fuller standfirst with details.", t, ["markets"], "News", feeds.FREE)
+        (m1,) = feeds.merge([short, rich])
+        self.assertEqual(m1.standfirst, "Much fuller standfirst with details.")
+        self.assertEqual(m1.sections, ["world", "markets"])
+        (m2,) = feeds.merge([rich, short])
+        self.assertEqual(m2.standfirst, "Much fuller standfirst with details.")
+        self.assertEqual(m2.sections, ["markets", "world"])
+
+    def test_parse_feed_rejects_unsafe_link_schemes_and_empty_netloc(self):
+        rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Mixed</title>
+        <item><title>JS</title><link>javascript:alert(1)</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        <item><title>Data</title><link>data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        <item><title>File</title><link>file:///etc/passwd</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        <item><title>NoHost</title><link>https:///only-a-path</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        <item><title>Relative</title><link>/news/123</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        <item><title>Valid</title><link>https://news.example/ok</link><pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item>
+        </channel></rss>"""
+        self.assertEqual([a.title for a in feeds.parse_feed(rss, "all", "Mixed")], ["Valid"])
+
+        atom = b"""<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Mixed</title>
+        <entry><title>JS</title><link href="javascript:alert(1)"/><published>2026-11-21T18:00:00Z</published></entry>
+        <entry><title>Good</title><link href="http://news.example/ok"/><published>2026-11-21T18:00:00Z</published></entry>
+        </feed>"""
+        self.assertEqual([a.title for a in feeds.parse_feed(atom, "all", "Mixed")], ["Good"])
 
 
 class FetchTest(unittest.TestCase):
@@ -123,6 +216,355 @@ class SourcesTest(unittest.TestCase):
             path.write_text('[[source]]\nname = "X"\n[source.feeds]\nall = "https://x.example/rss"\n', encoding="utf-8")
             (only,) = config.load({"DATA_DIR": tmp, "SOURCES_FILE": str(path)}).sources
             self.assertEqual((only.name, only.access, only.feeds), ("X", "free", (("all", "https://x.example/rss"),)))
+
+
+def _serve(handler_cls):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+class DownloadAndSecurityTest(unittest.TestCase):
+    def test_gzip_and_deflate_decompression_and_request_headers(self):
+        seen_headers = []
+        raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_deflate_bytes = raw_deflate.compress(RSS) + raw_deflate.flush()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                seen_headers.append((self.path, dict(self.headers)))
+                if self.path == "/gzip":
+                    body = gzip.compress(RSS)
+                    enc = "gzip"
+                elif self.path == "/deflate":
+                    body = zlib.compress(RSS)
+                    enc = "deflate"
+                else:
+                    body = raw_deflate_bytes
+                    enc = "deflate"
+                self.send_response(200)
+                self.send_header("Content-Encoding", enc)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd, base = _serve(Handler)
+        try:
+            with mock.patch("brief.feeds._check_url"):
+                for path in ("/gzip", "/deflate", "/raw-deflate"):
+                    self.assertEqual(feeds._download(base + path), RSS)
+            for _, hdrs in seen_headers:
+                self.assertEqual(hdrs.get("User-Agent"), feeds.USER_AGENT)
+                self.assertIn("gzip", hdrs.get("Accept-Encoding", ""))
+                self.assertIn("deflate", hdrs.get("Accept-Encoding", ""))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_size_cap_rejects_oversized_wire_and_decompressed_bodies(self):
+        bomb = gzip.compress(b"x" * 4096)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/cl":
+                    body = b"a" * 2000
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/stream":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"b" * 2000)
+                elif self.path == "/bomb":
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(bomb)))
+                    self.end_headers()
+                    self.wfile.write(bomb)
+
+        httpd, base = _serve(Handler)
+        try:
+            with mock.patch("brief.feeds._check_url"):
+                for path in ("/cl", "/stream", "/bomb"):
+                    with self.subTest(path=path):
+                        with self.assertRaises(ValueError) as ctx:
+                            feeds._download(base + path, max_bytes=1024, retries=0)
+                        self.assertIn("exceeds 1024 bytes", str(ctx.exception))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ssrf_blocks_private_loopback_link_local_multicast_reserved_and_cgnat(self):
+        blocked_urls = [
+            "http://127.0.0.1/feed",
+            "http://[::1]/feed",
+            "http://10.0.0.1/feed",
+            "http://172.16.5.1/feed",
+            "http://192.168.1.10/feed",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/feed",         # Tailscale CGNAT start
+            "http://100.127.255.254/feed",    # Tailscale CGNAT end
+            "http://224.0.0.1/feed",          # multicast
+            "http://240.0.0.1/feed",          # reserved
+            "http://0.0.0.0/feed",            # unspecified
+            "http://[fc00::1]/feed",          # IPv6 ULA
+            "http://[fe80::1]/feed",          # IPv6 link-local
+            "http://[::ffff:127.0.0.1]/feed", # IPv4-mapped loopback
+            "http://[::ffff:100.64.1.2]/feed",
+            "file:///etc/passwd",
+            "ftp://example.com/feed.xml",
+        ]
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(feeds.SSRFError):
+                    feeds._check_url(url)
+
+        # DNS resolving to private / CGNAT or mixed public + private IPs is blocked and never retried.
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.10.20", 443)),
+        ]
+        with (
+            mock.patch("brief.feeds.socket.getaddrinfo", return_value=fake_infos) as m_dns,
+            mock.patch("brief.feeds.time.sleep") as m_sleep,
+        ):
+            with self.assertRaises(feeds.SSRFError):
+                feeds._download("https://evil.example/feed.xml", retries=2)
+            self.assertEqual(m_dns.call_count, 1)
+            m_sleep.assert_not_called()
+
+        # Public address passes cleanly.
+        pub_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch("brief.feeds.socket.getaddrinfo", return_value=pub_info):
+            feeds._check_url("https://public.example/feed.xml")
+
+    def test_ssrf_blocks_redirects_to_private_or_cgnat_targets(self):
+        targets = {
+            "/to-meta": (302, "http://169.254.169.254/latest/meta-data/"),
+            "/to-cgnat": (307, "http://100.64.0.42/secret"),
+            "/to-file": (302, "file:///etc/passwd"),
+            "/to-ftp": (301, "ftp://example.com/feed.xml"),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                code, dest = targets[self.path]
+                self.send_response(code)
+                self.send_header("Location", dest)
+                self.end_headers()
+
+        httpd, base = _serve(Handler)
+        real_check = feeds._check_url
+
+        def allow_only_local_origin(url: str) -> None:
+            if url.startswith(base + "/"):
+                return
+            real_check(url)
+
+        try:
+            with mock.patch("brief.feeds._check_url", side_effect=allow_only_local_origin):
+                for path in targets:
+                    with self.subTest(path=path):
+                        with self.assertRaises(feeds.SSRFError):
+                            feeds._download(base + path, retries=1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_download_retries_transient_errors_and_not_permanent_4xx(self):
+        attempts = {"flaky": 0, "missing": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/flaky":
+                    attempts["flaky"] += 1
+                    if attempts["flaky"] < 3:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(RSS)))
+                    self.end_headers()
+                    self.wfile.write(RSS)
+                else:
+                    attempts["missing"] += 1
+                    self.send_response(404)
+                    self.end_headers()
+
+        httpd, base = _serve(Handler)
+        try:
+            with (
+                mock.patch("brief.feeds._check_url"),
+                mock.patch("brief.feeds.time.sleep") as m_sleep,
+            ):
+                body = feeds._download(base + "/flaky", retries=2)
+                self.assertEqual(body, RSS)
+                self.assertEqual(attempts["flaky"], 3)
+                self.assertEqual(m_sleep.call_count, 2)
+
+                m_sleep.reset_mock()
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    feeds._download(base + "/missing", retries=2)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+                self.assertEqual(attempts["missing"], 1)
+                m_sleep.assert_not_called()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Connection reset / timeout also retries and recovers when the next attempt succeeds.
+        calls = 0
+
+        class FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self, n=-1):
+                if getattr(self, "_done", False):
+                    return b""
+                self._done = True
+                return RSS
+
+        def flaky_open(req, timeout=20):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionResetError("reset by peer")
+            if calls == 2:
+                raise TimeoutError("timed out")
+            return FakeResp()
+
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = flaky_open
+        with (
+            mock.patch("brief.feeds._check_url"),
+            mock.patch("brief.feeds.urllib.request.build_opener", return_value=fake_opener),
+            mock.patch("brief.feeds.time.sleep") as m_sleep,
+        ):
+            self.assertEqual(feeds._download("https://ft.example/ft-edit", retries=2), RSS)
+            self.assertEqual(calls, 3)
+            self.assertEqual(m_sleep.call_count, 2)
+
+    def test_interleave_and_per_host_concurrency_cap(self):
+        big_ft = Source(
+            "FT",
+            tuple((f"s{i}", f"https://www.ft.com/s{i}") for i in range(6)),
+            "paywalled",
+            "https://www.ft.com/ft-edit",
+            "FT Edit",
+        )
+        bbc = Source("BBC", (("world", "https://feeds.bbci.co.uk/world"), ("biz", "https://feeds.bbci.co.uk/biz")))
+        jobs = [(s, sec, url) for s in (big_ft, bbc) for sec, url in s.feeds]
+        jobs += [(big_ft, big_ft.unlocked_label, big_ft.unlocked)]
+        order = [jobs[i] for i in feeds._interleave_jobs(jobs)]
+        # Interleaved round-robin across outlets, with FT Edit prioritised first for FT.
+        self.assertEqual([(s.name, sec) for s, sec, _ in order[:4]], [
+            ("FT", "FT Edit"), ("BBC", "world"), ("FT", "s0"), ("BBC", "biz"),
+        ])
+
+        lock = threading.Lock()
+        active: dict[str, int] = {}
+        peak: dict[str, int] = {}
+
+        def slow_download(url: str) -> bytes:
+            host = url.split("/")[2]
+            with lock:
+                active[host] = active.get(host, 0) + 1
+                peak[host] = max(peak.get(host, 0), active[host])
+            try:
+                time.sleep(0.03)
+                return EDIT if "ft-edit" in url else RSS
+            finally:
+                with lock:
+                    active[host] -= 1
+
+        articles, errors = feeds.fetch([big_ft, bbc], download=slow_download)
+        self.assertEqual(errors, [])
+        self.assertTrue(articles)
+        self.assertLessEqual(peak["www.ft.com"], feeds.MAX_PER_HOST)
+
+    def test_conditional_get_304_cache_hit_update_and_corrupt_recovery(self):
+        state = {"version": 1, "requests": []}
+        updated_rss = RSS.replace(b"Central bank holds rates", b"Central bank cuts rates")
+        last_mod = "Sat, 21 Nov 2026 19:00:00 GMT"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                inm = self.headers.get("If-None-Match")
+                ims = self.headers.get("If-Modified-Since")
+                state["requests"].append((inm, ims))
+                etag = f'"v{state["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                payload = RSS if state["version"] == 1 else updated_rss
+                self.send_response(200)
+                self.send_header("ETag", etag)
+                self.send_header("Last-Modified", last_mod)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        httpd, base = _serve(Handler)
+        try:
+            src = Source("CacheNews", (("world", base + "/feed.xml"),))
+            with tempfile.TemporaryDirectory() as tmp:
+                cache_file = Path(tmp) / "feed-cache.json"
+                with mock.patch("brief.feeds._check_url"):
+                    # Run 1: cache miss -> 200 OK, persisted to disk.
+                    a1, e1 = feeds.fetch([src], cache_path=cache_file)
+                    self.assertEqual(e1, [])
+                    self.assertTrue(cache_file.exists())
+                    self.assertEqual(state["requests"][0], (None, None))
+                    self.assertIn("Central bank holds rates", {a.title for a in a1})
+
+                    # Run 2: reloads cache from disk, sends validators, server replies 304 -> cached items returned.
+                    a2, e2 = feeds.fetch([src], cache_path=cache_file)
+                    self.assertEqual(e2, [])
+                    self.assertEqual(state["requests"][1], ('"v1"', last_mod))
+                    self.assertEqual([a.title for a in a2], [a.title for a in a1])
+
+                    # Run 3: server updates ETag -> 200 OK with fresh body.
+                    state["version"] = 2
+                    a3, e3 = feeds.fetch([src], cache_path=cache_file)
+                    self.assertEqual(e3, [])
+                    self.assertEqual(state["requests"][2], ('"v1"', last_mod))
+                    self.assertIn("Central bank cuts rates", {a.title for a in a3})
+
+                    # Corrupt cache file on disk must not break fetching.
+                    cache_file.write_text("{not valid json", encoding="utf-8")
+                    a4, e4 = feeds.fetch([src], cache_path=cache_file)
+                    self.assertEqual(e4, [])
+                    self.assertIn("Central bank cuts rates", {a.title for a in a4})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
