@@ -1,7 +1,8 @@
-# On every push and pull request: the unit tests, then the image, built (which runs the tests
-# again inside it), started and asked for /healthz. On main, the image is published as
-# ghcr.io/gonnzalofr/news-brief:main and :sha-<commit>. On a tag vX.Y.Z that matches VERSION,
-# also as :X.Y.Z, the version the homelab pins.
+# On every push and pull request: syntax/lint and unit tests, then the image, built with
+# Buildx GHA layer caching (which runs the tests again inside it), started and smoke-tested
+# against /, /archive, /api/latest.json, /readyz, /healthz and --version. On main, the image
+# is published as ghcr.io/gonnzalofr/news-brief:main and :sha-<commit>. On a tag vX.Y.Z that
+# matches VERSION, also as :X.Y.Z, the version the homelab pins.
 name: CI
 
 on:
@@ -22,7 +23,14 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -t . -v
+      - name: Syntax and lint
+        run: |
+          python -m compileall -q -f brief tests
+          if command -v ruff >/dev/null 2>&1; then
+            ruff check --select E,F,W --ignore E501 brief tests
+          fi
+      - name: Unit tests
+        run: python -W default -m unittest discover -s tests -t . -v
 
   image:
     needs: test
@@ -35,16 +43,45 @@ jobs:
       IMAGE: ghcr.io/gonnzalofr/news-brief
     steps:
       - uses: actions/checkout@v7
+      - name: Read VERSION
+        id: version
+        run: echo "value=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
       - name: A release's tag is VERSION
         if: startsWith(github.ref, 'refs/tags/v')
-        run: test "${GITHUB_REF_NAME#v}" = "$(cat VERSION)" || { echo "Tag $GITHUB_REF_NAME isn't VERSION $(cat VERSION)"; exit 1; }
+        run: test "${GITHUB_REF_NAME#v}" = "${{ steps.version.outputs.value }}" || { echo "Tag $GITHUB_REF_NAME isn't VERSION ${{ steps.version.outputs.value }}"; exit 1; }
+      - uses: docker/setup-buildx-action@v3
       - name: Build
-        run: docker build --pull --tag news-brief:ci --label "org.opencontainers.image.revision=${GITHUB_SHA}" --label "org.opencontainers.image.version=$(cat VERSION)" .
-      - name: Start it
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          pull: true
+          load: true
+          tags: news-brief:ci
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.value }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
         run: |
-          docker run --detach --name brief --publish 127.0.0.1:4960:4960 news-brief:ci
-          for _ in $(seq 1 30); do curl --silent --fail http://127.0.0.1:4960/healthz && exit 0; sleep 1; done
-          docker logs brief; exit 1
+          docker run --detach --name brief --env BRIEF_MODE=external --publish 127.0.0.1:4960:4960 news-brief:ci
+          trap 'docker rm -f brief >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:4960/healthz >/dev/null; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then docker logs brief; exit 1; fi
+          check() {
+            code="$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:4960$1")"
+            test "$code" = "$2" || { echo "GET $1 returned $code, expected $2"; docker logs brief; exit 1; }
+          }
+          check "/" 200
+          check "/archive" 200
+          check "/api/latest.json" 404
+          check "/readyz" 503
+          ver="$(docker exec brief python -m brief --version)"
+          test "$ver" = "${{ steps.version.outputs.value }}" || { echo "--version returned '$ver', expected '${{ steps.version.outputs.value }}'"; exit 1; }
       - name: Publish
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
