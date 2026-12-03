@@ -3,7 +3,7 @@
  "issued": "2026-11-22T07:00:00+01:00",
  "window_start": "2026-11-20T19:00:00+01:00",
  "window_end": "2026-11-22T07:00:00+01:00",
- "candidates": 187,
+ "candidates": 312,
  "stories": [
   {
    "id": "b3ba64e9-9482-4525-acc7-49825f3daace",
@@ -18,11 +18,27 @@
    ],
    "place": "Antalya",
    "published": "2026-11-21T18:07:02+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.theguardian.com/environment/2026/nov/21/eu-warns-no-deal-cop31-antalya",
+     "source": "Guardian",
+     "access": "free",
+     "via": ""
+    },
+    {
+     "url": "https://www.dw.com/en/cop31-talks-stall-over-fossil-fuel-language/a-70841290",
+     "source": "DW",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "FT",
+   "access": "unlocked",
+   "via": "FT Edit"
   },
   {
-   "id": "9f3c6ed6-c08f-4710-9683-ee2f5eb25841",
-   "url": "https://www.ft.com/content/9f3c6ed6-c08f-4710-9683-ee2f5eb25841",
+   "id": "https://www.bbc.co.uk/news/articles/c9f3c6ed6tech",
+   "url": "https://www.bbc.co.uk/news/articles/c9f3c6ed6tech",
    "headline": "US tech stocks plunge into a bear market",
    "summary": "The Nasdaq 100 ended its worst week since the Covid-19 crisis in a bear market. Anthropic shares fell 8.5% a day after their blockbuster debut, as fears over the AI spending boom sent investors toward havens.",
    "weight": 5,
@@ -32,11 +48,33 @@
    ],
    "place": "New York",
    "published": "2026-11-20T21:52:25+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.cnbc.com/2026/11/20/nasdaq-100-enters-bear-market-ai-selloff.html",
+     "source": "CNBC",
+     "access": "free",
+     "via": ""
+    },
+    {
+     "url": "https://www.cnbc.com/2026/11/20/anthropic-shares-slide-second-day-trading.html",
+     "source": "CNBC",
+     "access": "free",
+     "via": ""
+    },
+    {
+     "url": "https://www.theguardian.com/business/2026/nov/20/wall-street-tech-rout-ai-spending",
+     "source": "Guardian",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "BBC",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "5fbc2b9d-0360-4a1f-9e4a-3e86168cbbc5",
-   "url": "https://www.ft.com/content/5fbc2b9d-0360-4a1f-9e4a-3e86168cbbc5",
+   "id": "https://www.theguardian.com/world/2026/nov/21/hormuz-oil-shipments-drop-strikes",
+   "url": "https://www.theguardian.com/world/2026/nov/21/hormuz-oil-shipments-drop-strikes",
    "headline": "Oil through Hormuz falls as Iranian strikes increase",
    "summary": "Crude shipments through the strait are dropping again. One analyst calls the recovery in Middle Eastern exports “increasingly fragile”.",
    "weight": 4,
@@ -47,7 +85,23 @@
    ],
    "place": "Strait of Hormuz",
    "published": "2026-11-21T05:00:35+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.aljazeera.com/news/2026/11/21/gulf-tanker-traffic-slows-strait-of-hormuz",
+     "source": "Al Jazeera",
+     "access": "free",
+     "via": ""
+    },
+    {
+     "url": "https://www.bbc.co.uk/news/articles/c5fbc2b9doil",
+     "source": "BBC",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "Guardian",
+   "access": "free",
+   "via": ""
   },
   {
    "id": "9b28ed72-aac4-4291-9734-bf60b66645ab",
@@ -62,39 +116,45 @@
    ],
    "place": "Santa Clara",
    "published": "2026-11-20T21:58:08+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.cnbc.com/2026/11/20/nvidia-sec-accounting-inquiry.html",
+     "source": "CNBC",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "FT",
+   "access": "unlocked",
+   "via": "FT Edit"
   },
   {
-   "id": "90a8d0bd-32c8-471a-8696-e95555e41b78",
-   "url": "https://www.ft.com/content/90a8d0bd-32c8-471a-8696-e95555e41b78",
-   "headline": "Violence erupts in Sinaloa after Mexico captures “El Chapo Isidro”",
-   "summary": "Fausto Isidro Meza-Flores is on the FBI’s most-wanted list for trafficking drugs into the US. His capture set off violence across the state.",
+   "id": "https://www.politico.eu/article/costa-revives-digital-tax-eu-budget-deal/",
+   "url": "https://www.politico.eu/article/costa-revives-digital-tax-eu-budget-deal/",
+   "headline": "Costa revives a digital tax to close the EU budget deal",
+   "summary": "The latest seven-year plan scales back spending but would still be about a quarter larger than the current budget.",
    "weight": 3,
    "topics": [
-    "Latin America",
-    "Drugs"
+    "EU",
+    "Tax"
    ],
-   "place": "Culiacán",
-   "published": "2026-11-21T17:52:20+00:00",
-   "also": []
+   "place": "Brussels",
+   "published": "2026-11-21T11:38:04+00:00",
+   "also": [
+    {
+     "url": "https://www.dw.com/en/eu-budget-talks-digital-levy-returns/a-70840915",
+     "source": "DW",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "Politico Europe",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "53d9f3ef-e0cc-4605-8203-180a97d0d404",
-   "url": "https://www.ft.com/content/53d9f3ef-e0cc-4605-8203-180a97d0d404",
-   "headline": "Bukele sends 2,000 Salvadoran troops into Haiti",
-   "summary": "El Salvador’s president has deployed the troops to the Caribbean nation, and thousands of Haitians have greeted them with adulation.",
-   "weight": 3,
-   "topics": [
-    "Latin America",
-    "Security"
-   ],
-   "place": "Port-au-Prince",
-   "published": "2026-11-21T05:00:35+00:00",
-   "also": []
-  },
-  {
-   "id": "339c3a72-bce5-44ed-bc6c-c8a8199cfb40",
-   "url": "https://www.ft.com/content/339c3a72-bce5-44ed-bc6c-c8a8199cfb40",
+   "id": "https://www.dw.com/en/drone-war-optical-fibre-prices-ukraine/a-70839812",
+   "url": "https://www.dw.com/en/drone-war-optical-fibre-prices-ukraine/a-70839812",
    "headline": "The drone war sends optical fibre prices soaring",
    "summary": "Fibre-guided drones resist jamming, and the fibre now costs six times as much. The price surge threatens the drone advantage Kyiv has built.",
    "weight": 3,
@@ -105,25 +165,62 @@
    ],
    "place": "Kyiv",
    "published": "2026-11-21T05:00:08+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.bbc.co.uk/news/articles/c339c3a72kyiv",
+     "source": "BBC",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "DW",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "2e9c54a8-e2c5-4334-8141-9791267ae3c3",
-   "url": "https://www.ft.com/content/2e9c54a8-e2c5-4334-8141-9791267ae3c3",
-   "headline": "Costa revives a digital tax to close the EU budget deal",
-   "summary": "The latest seven-year plan scales back spending but would still be about a quarter larger than the current budget.",
+   "id": "https://www.bbc.co.uk/news/articles/c90a8d0bdsin",
+   "url": "https://www.bbc.co.uk/news/articles/c90a8d0bdsin",
+   "headline": "Violence erupts in Sinaloa after Mexico captures “El Chapo Isidro”",
+   "summary": "Fausto Isidro Meza-Flores is on the FBI’s most-wanted list for trafficking drugs into the US. His capture set off violence across the state.",
    "weight": 3,
    "topics": [
-    "EU",
-    "Tax"
+    "Latin America",
+    "Drugs"
    ],
-   "place": "Brussels",
-   "published": "2026-11-21T11:38:04+00:00",
-   "also": []
+   "place": "Culiacán",
+   "published": "2026-11-21T17:52:20+00:00",
+   "also": [
+    {
+     "url": "https://www.aljazeera.com/news/2026/11/21/clashes-sinaloa-after-cartel-leader-arrest",
+     "source": "Al Jazeera",
+     "access": "free",
+     "via": ""
+    }
+   ],
+   "source": "BBC",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "dc7749dc-0f40-44a6-80bc-7f747d383616",
-   "url": "https://www.ft.com/content/dc7749dc-0f40-44a6-80bc-7f747d383616",
+   "id": "https://www.theguardian.com/world/2026/nov/21/el-salvador-bukele-troops-haiti",
+   "url": "https://www.theguardian.com/world/2026/nov/21/el-salvador-bukele-troops-haiti",
+   "headline": "Bukele sends 2,000 Salvadoran troops into Haiti",
+   "summary": "El Salvador’s president has deployed the troops to the Caribbean nation, and thousands of Haitians have greeted them with adulation.",
+   "weight": 3,
+   "topics": [
+    "Latin America",
+    "Security"
+   ],
+   "place": "Port-au-Prince",
+   "published": "2026-11-21T05:00:35+00:00",
+   "also": [],
+   "source": "Guardian",
+   "access": "free",
+   "via": ""
+  },
+  {
+   "id": "https://arstechnica.com/ai/2026/11/amazon-nears-decart-acquisition/",
+   "url": "https://arstechnica.com/ai/2026/11/amazon-nears-decart-acquisition/",
    "headline": "Amazon closes in on a $7.5bn deal for AI start-up Decart",
    "summary": "The purchase would help AWS compete with Nvidia in the race for computing power.",
    "weight": 2,
@@ -133,33 +230,55 @@
    ],
    "place": "Seattle",
    "published": "2026-11-21T17:21:36+00:00",
-   "also": []
+   "also": [
+    {
+     "url": "https://www.ft.com/content/dc7749dc-0f40-44a6-80bc-7f747d383616",
+     "source": "FT",
+     "access": "unlocked",
+     "via": "FT Edit"
+    }
+   ],
+   "source": "Ars Technica",
+   "access": "free",
+   "via": ""
   }
  ],
  "lines": [
   {
-   "id": "e7d36416-9eb7-4479-a217-d593545499df",
-   "url": "https://www.ft.com/content/e7d36416-9eb7-4479-a217-d593545499df",
+   "id": "https://www.bbc.co.uk/news/articles/ce7d36416bay",
+   "url": "https://www.bbc.co.uk/news/articles/ce7d36416bay",
    "text": "Bayer’s $7.25bn settlement over cancer cases is approved by a US judge.",
-   "published": "2026-11-20T23:16:28+00:00"
+   "published": "2026-11-20T23:16:28+00:00",
+   "source": "BBC",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "b84dbcb1-f216-422e-89c7-f203e0ab2757",
-   "url": "https://www.ft.com/content/b84dbcb1-f216-422e-89c7-f203e0ab2757",
+   "id": "https://www.cnbc.com/2026/11/21/us-copper-shipments-china-tariffs.html",
+   "url": "https://www.cnbc.com/2026/11/21/us-copper-shipments-china-tariffs.html",
    "text": "Traders start moving US copper to China as tariff fears ease.",
-   "published": "2026-11-21T12:00:08+00:00"
+   "published": "2026-11-21T12:00:08+00:00",
+   "source": "CNBC",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "b647fcba-e5e6-4ca2-8417-8c9146eac39e",
-   "url": "https://www.ft.com/content/b647fcba-e5e6-4ca2-8417-8c9146eac39e",
+   "id": "https://www.politico.eu/article/european-defence-infrastructure-spending-boom/",
+   "url": "https://www.politico.eu/article/european-defence-infrastructure-spending-boom/",
    "text": "Builders bet on a €620bn boom in European defence infrastructure.",
-   "published": "2026-11-21T05:00:07+00:00"
+   "published": "2026-11-21T05:00:07+00:00",
+   "source": "Politico Europe",
+   "access": "free",
+   "via": ""
   },
   {
-   "id": "c893d0fa-ba27-4a3c-bfb6-4df3ccb7e6cc",
-   "url": "https://www.ft.com/content/c893d0fa-ba27-4a3c-bfb6-4df3ccb7e6cc",
-   "text": "US retailers head for a strong holiday season despite gloomy surveys.",
-   "published": "2026-11-21T12:00:08+00:00"
+   "id": "https://www.dw.com/en/germany-coalition-industrial-power-subsidies/a-70841002",
+   "url": "https://www.dw.com/en/germany-coalition-industrial-power-subsidies/a-70841002",
+   "text": "Germany’s coalition agrees a compromise on industrial power subsidies.",
+   "published": "2026-11-21T12:00:08+00:00",
+   "source": "DW",
+   "access": "free",
+   "via": ""
   }
  ],
  "reads": [
@@ -168,14 +287,60 @@
    "url": "https://www.ft.com/content/cd4ecaf3-0ded-4830-94a8-4d9c24098c07",
    "headline": "The chip war’s next battleground",
    "note": "As the US–China AI rivalry intensifies, the focus moves to supply chains.",
-   "published": "2026-11-21T05:00:36+00:00"
+   "published": "2026-11-21T05:00:36+00:00",
+   "source": "FT",
+   "access": "unlocked",
+   "via": "FT Edit"
   },
   {
-   "id": "67adfdc6-4cf9-4f7b-b751-f631535862d8",
-   "url": "https://www.ft.com/content/67adfdc6-4cf9-4f7b-b751-f631535862d8",
-   "headline": "Martin Wolf on the US midterms",
-   "note": "With historian Heather Cox Richardson on what the next two years may bring.",
-   "published": "2026-11-21T05:00:00+00:00"
+   "id": "https://www.theguardian.com/news/2026/nov/21/europe-power-grids-wind-solar-long-read",
+   "url": "https://www.theguardian.com/news/2026/nov/21/europe-power-grids-wind-solar-long-read",
+   "headline": "Why Europe’s grids are struggling to absorb its own wind and solar power",
+   "note": "A long read on the quiet engineering bottleneck behind the energy transition.",
+   "published": "2026-11-21T06:00:00+00:00",
+   "source": "Guardian",
+   "access": "free",
+   "via": ""
+  },
+  {
+   "id": "https://cepr.org/voxeu/columns/carbon-border-tariffs-global-trade",
+   "url": "https://cepr.org/voxeu/columns/carbon-border-tariffs-global-trade",
+   "headline": "What a decade of carbon border tariffs could mean for global trade",
+   "note": "Three trade economists model how the EU’s levy reshapes steel and cement flows.",
+   "published": "2026-11-21T08:15:00+00:00",
+   "source": "VoxEU",
+   "access": "free",
+   "via": ""
+  },
+  {
+   "id": "https://theconversation.com/how-fibre-optics-reshaped-battlefield-drones-245012",
+   "url": "https://theconversation.com/how-fibre-optics-reshaped-battlefield-drones-245012",
+   "headline": "How low-cost fibre optics reshaped modern battlefield tactics",
+   "note": "Why unjammable spools of glass thread have outpaced electronic warfare.",
+   "published": "2026-11-21T09:30:00+00:00",
+   "source": "The Conversation",
+   "access": "free",
+   "via": ""
+  },
+  {
+   "id": "https://restofworld.org/2026/malaysia-johor-ai-data-centres/",
+   "url": "https://restofworld.org/2026/malaysia-johor-ai-data-centres/",
+   "headline": "Inside the server farms turning southern Malaysia into an AI hub",
+   "note": "Local water boards and utilities are wrestling with hyperscale demand across the causeway from Singapore.",
+   "published": "2026-11-21T10:45:00+00:00",
+   "source": "Rest of World",
+   "access": "free",
+   "via": ""
+  },
+  {
+   "id": "https://www.propublica.org/article/private-water-utilities-drought-costs",
+   "url": "https://www.propublica.org/article/private-water-utilities-drought-costs",
+   "headline": "Who pays when private water utilities run dry",
+   "note": "An investigation into municipal buy-outs and rising household bills across the US Southwest.",
+   "published": "2026-11-21T11:20:00+00:00",
+   "source": "ProPublica",
+   "access": "free",
+   "via": ""
   }
  ],
  "writer": "claude-opus-5-5 (Claude)",
