@@ -1,11 +1,10 @@
+import http.client
 import io
 import json
 import os
 import tempfile
 import threading
 import unittest
-import urllib.error
-import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -151,6 +150,76 @@ class ExternalTest(unittest.TestCase):
         out = external.fetch(self.cfg, self.store, now=NOW.replace(day=23), fetch=fake_fetch, send=self.send)
         self.assertEqual(out["brief"]["window_start"], "2026-11-22T07:00:00+01:00")
 
+    def test_fetch_includes_unique_fetch_id_and_ingest_enforces_it(self):
+        first = self.fetch()
+        second = self.fetch()
+        fid1, fid2 = first["fetch_id"], second["fetch_id"]
+        self.assertEqual(len(fid1), 12)
+        self.assertEqual(fid1, first["brief"]["fetch_id"])
+        self.assertNotEqual(fid1, fid2)
+        pending = json.loads(self.store.pending_path.read_text(encoding="utf-8"))
+        self.assertEqual((pending["fetch_id"], pending["brief"]["fetch_id"]), (fid2, fid2))
+
+        with self.assertRaises(external.Invalid) as ctx:
+            self.ingest(ANSWER, fetch_id=fid1)
+        self.assertIn("fetch_id mismatch", ctx.exception.problems[0])
+        self.assertTrue(self.store.pending_path.exists())
+        self.assertEqual(self.store.dates(), [])
+        self.assertEqual(self.pushes, [])
+
+        with self.assertRaises(external.Invalid):
+            self.ingest(None, fallback=True, fetch_id=fid1)
+        self.assertTrue(self.store.pending_path.exists())
+
+        brief, pushed = self.ingest(ANSWER, fetch_id=fid2)
+        self.assertTrue(pushed)
+        self.assertEqual(brief.date, "2026-11-22")
+
+    def test_fetch_skip_if_today(self):
+        calls = []
+
+        def tracked(_sources):
+            calls.append(1)
+            return fake_fetch(_sources)
+
+        out = external.fetch(self.cfg, self.store, now=NOW, fetch=tracked, send=self.send, skip_if_today=True)
+        self.assertNotIn("skipped", out)
+        self.assertEqual(len(calls), 1)
+        self.ingest(ANSWER)
+        state_before = self.store.state()
+
+        skipped = external.fetch(self.cfg, self.store, now=NOW, fetch=tracked, send=self.send, skip_if_today=True)
+        self.assertEqual(skipped, {"skipped": True, "date": "2026-11-22"})
+        self.assertEqual(len(calls), 1)  # feeds were not fetched again
+        self.assertFalse(self.store.pending_path.exists())
+        self.assertEqual(self.store.state(), state_before)
+
+        tomorrow = external.fetch(self.cfg, self.store, now=NOW + timedelta(days=1), fetch=tracked, send=self.send, skip_if_today=True)
+        self.assertNotIn("skipped", tomorrow)
+        self.assertEqual(len(calls), 2)
+
+    def test_ingest_dry_run_validates_without_writing_or_pushing(self):
+        out = self.fetch()
+        state_before = self.store.state()
+        brief, pushed = self.ingest(ANSWER, writer="claude", fetch_id=out["fetch_id"], dry_run=True)
+        self.assertFalse(pushed)
+        self.assertEqual((brief.date, brief.writer, len(brief.stories)), ("2026-11-22", "claude", 2))
+        self.assertEqual(self.store.dates(), [])
+        self.assertEqual(self.store.state(), state_before)
+        self.assertTrue(self.store.pending_path.exists())
+        self.assertEqual(self.pushes, [])
+
+        bad = json.loads(json.dumps(ANSWER))
+        bad["stories"][0]["weight"] = 9
+        with self.assertRaises(external.Invalid):
+            self.ingest(bad, dry_run=True)
+        self.assertTrue(self.store.pending_path.exists())
+
+        # The real ingest still works with the preserved pending.json.
+        real, pushed = self.ingest(ANSWER, writer="claude", fetch_id=out["fetch_id"])
+        self.assertTrue(pushed)
+        self.assertEqual(self.store.load("2026-11-22"), real)
+
 
 class ProblemsTest(unittest.TestCase):
     def test_an_answer_that_follows_the_rules_has_none(self):
@@ -249,6 +318,145 @@ class CliTest(unittest.TestCase):
         code, out, _ = self.run_cli("ingest", "--fallback")
         self.assertEqual((code, json.loads(out)["writer"]), (0, ""))
 
+    def test_cli_fetch_id_mismatch_exits_2_and_preserves_pending(self):
+        _, out1, _ = self.run_cli("fetch")
+        fid1 = json.loads(out1)["fetch_id"]
+        _, out2, _ = self.run_cli("fetch")
+        data2 = json.loads(out2)
+        fid2 = data2["fetch_id"]
+        self.assertNotEqual(fid1, fid2)
+
+        code, out, err = self.run_cli("ingest", "--fetch-id", fid1)
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertIn("fetch_id mismatch", err)
+        self.assertEqual(json.loads((Path(self.tmp.name) / "pending.json").read_text(encoding="utf-8"))["fetch_id"], fid2)
+
+        answer = {"stories": [{"id": data2["items"][0]["id"], "source": "FT", "also": [], "headline": "Talks stall",
+                               "summary": "They stalled.", "weight": 4, "topics": ["Energy"], "place": "Antalya"}],
+                  "lines": [], "reads": []}
+        code, out, _ = self.run_cli("ingest", "--fetch-id", fid2, "--model", "antigravity", stdin=json.dumps(answer))
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["ok"])
+
+    def test_cli_fetch_skip_if_today(self):
+        self.run_cli("fetch")
+        self.run_cli("ingest", "--fallback")
+        with mock.patch("brief.feeds.fetch", side_effect=AssertionError("should not fetch")):
+            code, out, _ = self.run_cli("fetch", "--skip-if-today")
+        self.assertEqual(code, 0)
+        body = json.loads(out)
+        self.assertTrue(body["skipped"])
+        self.assertEqual(body["date"], datetime.now(TZ).date().isoformat())
+        self.assertFalse((Path(self.tmp.name) / "pending.json").exists())
+
+    def test_cli_ingest_dry_run(self):
+        _, out, _ = self.run_cli("fetch")
+        items = json.loads(out)["items"]
+        answer = {"stories": [{"id": items[0]["id"], "source": "FT", "also": [], "headline": "Talks stall",
+                               "summary": "They stalled.", "weight": 4, "topics": ["Energy"], "place": ""}],
+                  "lines": [], "reads": []}
+        code, out, _ = self.run_cli("ingest", "--dry-run", "--model", "antigravity", stdin=json.dumps(answer))
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertEqual((summary["ok"], summary["dry_run"], summary["pushed"], summary["stories"]), (True, True, False, 1))
+        self.assertEqual(list((Path(self.tmp.name) / "briefs").glob("*.json")), [])
+        self.assertTrue((Path(self.tmp.name) / "pending.json").exists())
+
+    def test_version_and_sample_work_without_valid_config(self):
+        expected = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        broken_env = {"BRIEF_MODE": "broken", "NTFY_URL": "https://ntfy.sh", "SOURCES_FILE": "/nonexistent/sources.toml", "PORT": "nope"}
+        with mock.patch.dict(os.environ, broken_env):
+            code, out, _ = self.run_cli("--version")
+            self.assertEqual((code, out.strip()), (0, expected))
+
+            sample_out = Path(self.tmp.name) / "offline-sample.html"
+            code, out, _ = self.run_cli("sample", "--out", str(sample_out))
+            self.assertEqual(code, 0)
+            self.assertIn("Morning Brief", sample_out.read_text(encoding="utf-8"))
+
+    def test_check_sources_reports_counts_and_ft_edit_rate_without_mutating_state(self):
+        mixed = [
+            art(1, "FT Edit pick", 12, source="FT", access="unlocked", via="FT Edit"),
+            art(2, "FT paywalled", 11, source="FT", access="paywalled"),
+            art(3, "BBC report", 10, source="BBC", access="free"),
+        ]
+        with mock.patch("brief.feeds.fetch", return_value=(mixed, [])):
+            code, out, _ = self.run_cli("check-sources")
+        self.assertEqual(code, 0)
+        self.assertIn("FT: 2 items (1 FT Edit / 1 paywalled, 50.0% FT Edit match rate)", out)
+        self.assertIn("BBC: 1 items", out)
+        self.assertIn("Total: 3 items", out)
+        self.assertFalse((Path(self.tmp.name) / "pending.json").exists())
+        self.assertFalse((Path(self.tmp.name) / "state.json").exists())
+
+        with mock.patch("brief.feeds.fetch", return_value=(mixed, ["FT markets: timed out"])):
+            code, out, _ = self.run_cli("check-sources", "--json")
+        self.assertEqual(code, 1)
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        ft = next(o for o in report["outlets"] if o["name"] == "FT")
+        self.assertEqual((ft["items"], ft["unlocked"], ft["paywalled"], ft["unlocked_match_rate"]), (2, 1, 1, 0.5))
+        self.assertEqual(ft["errors"], ["FT markets: timed out"])
+        self.assertFalse((Path(self.tmp.name) / "pending.json").exists())
+        self.assertFalse((Path(self.tmp.name) / "state.json").exists())
+
+    def test_export_markdown(self):
+        self.assertEqual(self.run_cli("export", "--markdown")[0], 1)
+        now = datetime.now(TZ)
+        items = [
+            art(1, "Talks stall", 12, source="BBC", access="free"),
+            art(2, "Oil falls", 11, source="FT", access="unlocked", via="FT Edit"),
+            art(3, "Court ruling", 10, source="Guardian", access="free"),
+            art(4, "Weekend essay", 9, source="Guardian", access="free"),
+        ]
+        items = [replace(a, published=now - timedelta(hours=i + 1)) for i, a in enumerate(items)]
+        with mock.patch("brief.feeds.fetch", return_value=(items, [])):
+            self.run_cli("fetch")
+        answer = {
+            "stories": [{
+                "id": items[0].id, "source": "BBC", "also": [items[1].id],
+                "headline": "Talks stall in Geneva", "summary": "Diplomats adjourned without a deal.",
+                "weight": 5, "topics": ["US politics", "Energy"], "place": "Geneva",
+            }],
+            "lines": [{"id": items[2].id, "source": "Guardian", "text": "The court upheld the fine."}],
+            "reads": [{"id": items[3].id, "source": "Guardian", "note": "A look at Europe's grid."}],
+        }
+        code, _, _ = self.run_cli("ingest", "--model", "claude", "--date", "2026-11-22", stdin=json.dumps(answer))
+        self.assertEqual(code, 0)
+
+        code, md, _ = self.run_cli("export", "--date", "2026-11-22", "--markdown")
+        self.assertEqual(code, 0)
+        self.assertTrue(md.startswith("---\n"))
+        self.assertIn("date: 2026-11-22\n", md)
+        self.assertIn('writer: "claude"\n', md)
+        self.assertIn("  - news-brief\n", md)
+        self.assertIn("  - us-politics\n", md)
+        self.assertIn("  - energy\n", md)
+        self.assertIn('url: "https://brief.example/2026-11-22"\n', md)
+        self.assertIn("# Morning Brief — Sun 22 Nov 2026", md)
+        self.assertIn(f"### 1. [Talks stall in Geneva]({items[0].url}) — BBC", md)
+        self.assertIn("*Weight 5/5 · Geneva · US politics, Energy ·", md)
+        self.assertIn(f"*Also reported by* [FT Edit]({items[1].url})", md)
+        self.assertIn("## Also", md)
+        self.assertIn(f"- The court upheld the fine. ([Guardian]({items[2].url}))", md)
+        self.assertIn("## For the weekend", md)
+        self.assertIn(f"- **[Weekend essay]({items[3].url})** (Guardian) — A look at Europe's grid.", md)
+
+        # Latest without --date matches the same brief; missing date exits 1.
+        code_latest, md_latest, _ = self.run_cli("export", "--markdown")
+        self.assertEqual((code_latest, md_latest), (0, md))
+        self.assertEqual(self.run_cli("export", "--date", "2020-01-01", "--markdown")[0], 1)
+
+    def test_serve_closes_server_cleanly(self):
+        fake_httpd = mock.Mock()
+        c = cfg(self.tmp.name, BRIEF_MODE="external")
+        with mock.patch("brief.server.serve", return_value=fake_httpd), mock.patch("signal.signal"):
+            code = cli._serve(c, Store(c.data_dir))
+        self.assertEqual(code, 0)
+        fake_httpd.serve_forever.assert_called_once()
+        fake_httpd.server_close.assert_called_once()
+
 
 class ModeTest(unittest.TestCase):
     def test_external_mode_starts_no_scheduler(self):
@@ -276,24 +484,30 @@ class ServerTest(unittest.TestCase):
         self.cfg = cfg(self.tmp.name, HOST="127.0.0.1", PORT="0", BRIEF_MODE="external")
         self.store = Store(self.cfg.data_dir)
         self.httpd = server.serve(self.cfg, self.store)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.httpd.server_address[1]
 
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.thread.join(timeout=5)
         self.tmp.cleanup()
 
     def get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            with urllib.request.urlopen(self.base + path, timeout=5) as r:
-                return r.status, r.headers.get("Content-Type"), r.read()
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.headers.get("Content-Type"), exc.read()
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, resp.getheader("Content-Type"), resp.read()
+        finally:
+            conn.close()
 
     def test_latest_json_readyz_and_pages(self):
-        self.assertEqual(self.get("/api/latest.json")[0], 404)
-        self.assertEqual(self.get("/readyz")[0], 503)
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+            self.assertEqual(self.get("/api/latest.json")[0], 404)
+            self.assertEqual(self.get("/readyz")[0], 503)
+            self.assertEqual(self.get("/archive")[0], 200)
         external.fetch(self.cfg, self.store, now=datetime.now(TZ), fetch=lambda _: ([a for a in ARTICLES], []), push=False)
         # The articles are from 21 Nov, so the window may hold none: the brief goes out either way.
         external.ingest(self.cfg, self.store, json.dumps(ANSWER), push=False, fallback=True)
@@ -303,6 +517,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.get("/readyz")[0], 200)
         self.assertEqual(self.get("/healthz")[0], 200)
         self.assertEqual(self.get("/")[0], 200)
+        self.assertEqual(self.get("/archive")[0], 200)
 
     def test_the_icon_is_served(self):
         for path, ctype, start in (("/favicon.svg", "image/svg+xml", b"<svg"), ("/favicon.ico", "image/x-icon", b"\x00\x00\x01\x00"),

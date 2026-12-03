@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 
 from . import prompt
@@ -10,6 +10,12 @@ from .feeds import PAYWALLED, UNLOCKED, Article
 
 # Briefs saved before 0.3.0 had only the FT, and no access: they keep showing "FT".
 OLD_SOURCE = "FT"
+
+
+def _known(cls: type, d: dict) -> dict:
+    """Keep only fields that `cls` knows, so briefs written by newer versions still load."""
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in d.items() if k in names}
 
 
 def label(source: str, access: str, via: str = "") -> str:
@@ -33,6 +39,10 @@ class Also:
     @property
     def label(self) -> str:
         return label(self.source, self.access, self.via)
+
+    @classmethod
+    def from_dict(cls, d: dict | str) -> "Also":
+        return cls(url=d) if isinstance(d, str) else cls(**_known(cls, d))
 
 
 @dataclass
@@ -69,6 +79,10 @@ class Line:
     def label(self) -> str:
         return label(self.source, self.access, self.via)
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "Line":
+        return cls(**_known(cls, d))
+
 
 @dataclass
 class Read:
@@ -85,10 +99,14 @@ class Read:
     def label(self) -> str:
         return label(self.source, self.access, self.via)
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "Read":
+        return cls(**_known(cls, d))
+
 
 def _story(d: dict) -> Story:
-    also = [Also(url=a) if isinstance(a, str) else Also(**a) for a in d.get("also", [])]
-    return Story(**{k: v for k, v in d.items() if k != "also"}, also=also)
+    also = [Also.from_dict(a) for a in d.get("also", [])]
+    return Story(**{k: v for k, v in _known(Story, d).items() if k != "also"}, also=also)
 
 
 def _origin(a: Article) -> dict:
@@ -113,11 +131,12 @@ class Brief:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Brief":
+        top = {k: v for k, v in _known(cls, d).items() if k not in {"stories", "lines", "reads"}}
         return cls(
-            **{k: v for k, v in d.items() if k not in {"stories", "lines", "reads"}},
+            **top,
             stories=[_story(s) for s in d.get("stories", [])],
-            lines=[Line(**x) for x in d.get("lines", [])],
-            reads=[Read(**r) for r in d.get("reads", [])],
+            lines=[Line.from_dict(x) for x in d.get("lines", [])],
+            reads=[Read.from_dict(r) for r in d.get("reads", [])],
         )
 
 
@@ -157,16 +176,22 @@ def from_model(data: dict, candidates: list[Article]) -> tuple[list[Story], list
         headline, summary = text(s.get("headline")) or (a.title if a else ""), text(s.get("summary"))
         if not a or not summary:
             continue
-        try:
-            weight = min(5, max(2, int(s.get("weight", 2))))
-        except (TypeError, ValueError):
+        raw_weight = s.get("weight", 2)
+        if isinstance(raw_weight, bool):
             weight = 2
+        else:
+            try:
+                weight = min(5, max(2, int(raw_weight)))
+            except (TypeError, ValueError):
+                weight = 2
         topics: list[str] = []
-        for t in s.get("topics") or []:
+        raw_topics = s.get("topics")
+        for t in raw_topics if isinstance(raw_topics, list) else []:
             t = text(t)
             if t and t.lower() not in {x.lower() for x in topics}:
                 topics.append(t)
-        others = [by_id[x] for x in (s.get("also") or []) if take(x)]
+        raw_also = s.get("also")
+        others = [by_id[x] for x in (raw_also if isinstance(raw_also, list) else []) if take(x)]
         if not a.readable:
             # The link goes to a version the reader can open, or the story is left out.
             open_ = next((o for o in others if o.readable), None)
@@ -266,6 +291,19 @@ def problems(data: object, candidates: list[Article]) -> list[str]:
                     out.append(f"{at}.topics must hold one to three topics, not {len(topics)}")
                 if any(isinstance(t, str) and not t.strip() for t in topics):
                     out.append(f"{at}.topics has an empty topic")
+                seen_topics: dict[str, str] = {}
+                for t in topics:
+                    if not isinstance(t, str):
+                        continue
+                    norm = " ".join(t.split()).lower()
+                    if not norm:
+                        continue
+                    if norm in seen_topics:
+                        first = seen_topics[norm]
+                        detail = f" (matches {first!r})" if first != t else ""
+                        out.append(f"{at}.topics has a duplicate topic {t!r}{detail}")
+                    else:
+                        seen_topics[norm] = t
             own = by_id.get(item.get("id")) if isinstance(item.get("id"), str) else None
             given = item.get("source")
             if own and isinstance(given, str) and " ".join(given.split()).lower() != own.source.lower():
@@ -282,7 +320,7 @@ def problems(data: object, candidates: list[Article]) -> list[str]:
                 else:
                     out.append(f"{at}.id {own.id!r} is paywalled and the reader can't open it: leave it out")
             refs = [("id", item.get("id"))]
-            if isinstance(item.get("also"), list):
+            if key == "stories" and isinstance(item.get("also"), list):
                 refs += [(f"also[{j}]", x) for j, x in enumerate(item["also"])]
             for where, ref in refs:
                 if not isinstance(ref, str):

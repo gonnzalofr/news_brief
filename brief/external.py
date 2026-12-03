@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import uuid
 from datetime import datetime
 from typing import Callable
 
@@ -41,17 +42,24 @@ class Invalid(ValueError):
 
 def fetch(
     cfg: Config, store: Store, now: datetime | None = None, push: bool = True,
-    fetch: Callable | None = None, send: Callable | None = None,
+    fetch: Callable | None = None, send: Callable | None = None, skip_if_today: bool = False,
 ) -> dict:
     """Reads the feeds, saves pending.json, and returns what the agent needs to write the brief.
 
-    Raises job.NoFeeds (pushed, unless push is False) when every feed failed.
+    With `skip_if_today`, returns `{"skipped": True, "date": ...}` without reading feeds or
+    touching pending.json when today's brief already exists. Raises job.NoFeeds (pushed, unless
+    push is False) when every feed failed.
     """
     now = (now or datetime.now(cfg.tz)).astimezone(cfg.tz)
-    start, end, candidates, feed_errors, unlocked = job.collect(cfg, store, now, push, fetch or feeds.fetch, send or notify.send)
     day = now.date()
+    if skip_if_today and store.load(day.isoformat()) is not None:
+        log.info("brief for %s already exists; skipping fetch", day.isoformat())
+        return {"skipped": True, "date": day.isoformat()}
+    start, end, candidates, feed_errors, unlocked = job.collect(cfg, store, now, push, fetch or feeds.fetch, send or notify.send)
+    fetch_id = uuid.uuid4().hex[:12]
     brief = {
         "date": day.isoformat(),
+        "fetch_id": fetch_id,
         "fetched": iso(now),
         "window_start": iso(start),
         "window_end": iso(end),
@@ -62,13 +70,14 @@ def fetch(
         "unlocked": unlocked,  # every id the reader's subscription opens now (FT Edit), recorded when the brief goes out
     }
     items = [a.to_dict() for a in candidates]
-    store.save_pending({"version": PENDING_VERSION, "brief": brief, "items": items})
-    log.info("%d items for %s kept in %s", len(items), brief["date"], store.pending_path)
+    store.save_pending({"version": PENDING_VERSION, "fetch_id": fetch_id, "brief": brief, "items": items})
+    log.info("%d items for %s kept in %s (fetch_id=%s)", len(items), brief["date"], store.pending_path, fetch_id)
     how = prompt.AGENT if candidates else (
         "No outlet published anything in this window. Run `python -m brief ingest --fallback` to send "
         "the brief that says so."
     )
     return {
+        "fetch_id": fetch_id,
         "brief": brief,
         "instructions": {
             "how": how,
@@ -100,20 +109,39 @@ def load_pending(store: Store) -> tuple[dict, list[Article]]:
         raise NoPending(f"No pending brief at {store.pending_path}: run `python -m brief fetch` first.")
     if pending.get("version") != PENDING_VERSION:
         raise NoPending(f"{store.pending_path} is from another version of news_brief: run `python -m brief fetch` again.")
-    return pending["brief"], [Article.from_dict(d) for d in pending["items"]]
+    meta = dict(pending["brief"])
+    if "fetch_id" not in meta and "fetch_id" in pending:
+        meta["fetch_id"] = pending["fetch_id"]
+    return meta, [Article.from_dict(d) for d in pending["items"]]
+
+
+def check_fetch_id(meta: dict, fetch_id: str) -> None:
+    """Rejects a stale ingest when another fetch has overwritten pending.json."""
+    if not fetch_id:
+        return
+    actual = meta.get("fetch_id") or ""
+    if fetch_id != actual:
+        raise Invalid([
+            f"fetch_id mismatch: expected {fetch_id!r}, pending.json has {actual or '(none)'!r} "
+            "(another fetch may have overwritten it)"
+        ])
 
 
 def ingest(
     cfg: Config, store: Store, text: str | None, writer: str = "", day: str = "", fallback: bool = False,
     push: bool = True, now: datetime | None = None, send: Callable | None = None,
+    fetch_id: str = "", dry_run: bool = False,
 ) -> tuple[Brief, bool]:
     """Checks the answer against pending.json and publishes the brief; then pending.json goes.
 
     The brief and whether the push went out. Raises NoPending, or Invalid with every problem
     found, in which case nothing is saved and pending.json stays for the next try. With
     `fallback`, or when the window held no items, `text` is not read: the outlets' own headlines go out.
+    With `dry_run`, full validation runs and the brief is returned without saving, updating state,
+    clearing pending.json, or pushing.
     """
     meta, candidates = load_pending(store)
+    check_fetch_id(meta, fetch_id)
     now = (now or datetime.now(cfg.tz)).astimezone(cfg.tz)
     failures = [f"feed {x}" for x in meta.get("feed_errors", [])]
 
@@ -141,6 +169,9 @@ def ingest(
         writer=writer,
         failures=failures,
     )
+    if dry_run:
+        log.info("dry-run %s: %d stories by %s (nothing saved)", brief.date, len(brief.stories), brief.writer or "no model")
+        return brief, False
     pushed = job.publish(cfg, store, brief, push, send or notify.send, meta.get("unlocked"))
     store.clear_pending()
     log.info("%s: %d stories by %s", brief.date, len(brief.stories), brief.writer or "no model")

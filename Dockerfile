@@ -23,5 +23,5 @@ VOLUME /data
 USER 10001:10001
 EXPOSE 4960
 HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4960/healthz', timeout=4)"]
+  CMD ["python", "-c", "import http.client, sys; c = http.client.HTTPConnection('127.0.0.1', 4960, timeout=4); c.request('GET', '/healthz'); r = c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 200 else 1)"]
 CMD ["python", "-m", "brief", "serve"]
