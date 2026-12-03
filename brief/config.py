@@ -50,6 +50,9 @@ class Config:
     mode: str = "internal"
     # The first brief, or one after a gap, covers at most this many hours.
     max_window_hours: int = 72
+    tts_url: str = ""
+    tts_voice: str = "alloy"
+    tts_format: str = "mp3"
 
 
 class ConfigError(ValueError):
@@ -121,6 +124,14 @@ def load(env: dict[str, str] | None = None) -> Config:
             raise ConfigError(f"NTFY_URL must be an http(s) URL, got {ntfy_url!r}")
         if not parts.path.strip("/"):
             raise ConfigError("NTFY_URL must name a topic: https://ntfy.sh/<topic>")
+    tts_url = get("TTS_URL")
+    if tts_url:
+        parts = urlsplit(tts_url)
+        if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
+            raise ConfigError(f"TTS_URL must be an http(s) URL, got {tts_url!r}")
+    tts_format = get("TTS_FORMAT", "mp3").lower()
+    if tts_format not in {"mp3", "wav", "ogg"}:
+        raise ConfigError(f"TTS_FORMAT must be mp3, wav or ogg, got {tts_format!r}")
     effort = get("ANTHROPIC_EFFORT", "medium")
     if effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise ConfigError(f"ANTHROPIC_EFFORT must be low, medium, high, xhigh or max, got {effort!r}")
@@ -158,4 +169,7 @@ def load(env: dict[str, str] | None = None) -> Config:
         port=port,
         tweaks=get("BRIEF_TWEAKS") in {"1", "true", "yes"},
         mode=mode,
+        tts_url=tts_url,
+        tts_voice=get("TTS_VOICE", "alloy"),
+        tts_format=tts_format,
     )
