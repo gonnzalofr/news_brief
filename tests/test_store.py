@@ -289,8 +289,8 @@ class BriefIndexTest(unittest.TestCase):
         # Lines & reads
         bayer_hits = self.index.search("Bayer")
         self.assertEqual((len(bayer_hits), bayer_hits[0].kind), (1, "line"))
-        wolf_hits = self.index.search("Martin Wolf")
-        self.assertEqual((len(wolf_hits), wolf_hits[0].kind), (1, "read"))
+        read_hits = self.index.search("ProPublica")
+        self.assertEqual((len(read_hits), read_hits[0].kind), (1, "read"))
         # Source & unlocked label ("FT Edit", "Guardian")
         self.assertTrue(any(h.label == "FT Edit" for h in self.index.search('"FT Edit"')))
         self.assertTrue(any(h.source == "Guardian" for h in self.index.search("Guardian")))

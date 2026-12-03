@@ -269,7 +269,7 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         st = json.loads(body)
         self.assertEqual(st["date"], "2026-11-22")
         self.assertEqual(st["lead"], "EU raises the prospect of ‘no deal’ at COP31")
-        self.assertEqual((st["stories"], st["candidates"], st["by_model"], st["ready"]), (9, 187, True, True))
+        self.assertEqual((st["stories"], st["candidates"], st["by_model"], st["ready"]), (9, 312, True, True))
         self.assertIsInstance(st["age_hours"], float)
 
         # Single brief API
