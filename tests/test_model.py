@@ -1,7 +1,7 @@
 import unittest
 
 from brief import render
-from brief.model import Brief, digest, from_model, label, problems, related, without_model
+from brief.model import Brief, Line, Read, digest, from_model, label, problems, related, without_model
 from tests.helpers import art
 
 CANDIDATES = [art(1, "Talks stall", 18), art(2, "Oil falls", 5), art(3, "Chip probe", 4), art(4, "A ruling", 3), art(5, "An essay", 2)]
@@ -52,6 +52,13 @@ class FromModelTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 from_model(bad, CANDIDATES)
 
+    def test_handles_malformed_topics_also_and_bool_weight(self):
+        (s,), _, _ = from_model(
+            {"stories": [{**story(0, weight=True), "topics": "AI", "also": ID[1]}], "lines": [], "reads": []},
+            CANDIDATES,
+        )
+        self.assertEqual((s.weight, s.topics, s.also), (2, [], []))
+
 
 class OtherTest(unittest.TestCase):
     def test_related_by_shared_topic_ignoring_case(self):
@@ -70,6 +77,37 @@ class OtherTest(unittest.TestCase):
         stories, lines, reads = from_model({"stories": [story(0)], "lines": [], "reads": []}, CANDIDATES)
         b = Brief("2026-11-22", "2026-11-22T07:00:00+01:00", "a", "b", 5, stories, lines, reads, "m (Claude)")
         self.assertEqual(Brief.from_dict(b.to_dict()), b)
+
+    def test_from_dict_ignores_unknown_json_fields(self):
+        stories, lines, reads = from_model(
+            {
+                "stories": [story(0, also=[ID[1]])],
+                "lines": [{"id": ID[3], "text": "A ruling."}],
+                "reads": [{"id": ID[4], "note": "Worth reading."}],
+            },
+            CANDIDATES,
+        )
+        b = Brief("2026-11-22", "2026-11-22T07:00:00+01:00", "a", "b", 5, stories, lines, reads, "m (Claude)")
+        raw = b.to_dict()
+        raw["future_top_level"] = {"v": 99}
+        raw["stories"][0]["future_story_field"] = "extra"
+        raw["stories"][0]["also"][0]["future_also_field"] = True
+        raw["lines"][0]["future_line_field"] = 42
+        raw["reads"][0]["future_read_field"] = ["x"]
+        self.assertEqual(Brief.from_dict(raw), b)
+        self.assertEqual(Line.from_dict(raw["lines"][0]), lines[0])
+        self.assertEqual(Read.from_dict(raw["reads"][0]), reads[0])
+
+    def test_problems_rejects_duplicate_topics_ignoring_case_and_spacing(self):
+        base = {"lines": [], "reads": []}
+        self.assertEqual(problems({**base, "stories": [story(0, topics=("AI", "EU", "Oil"))]}, CANDIDATES), [])
+        for bad_topics, expect in (
+            (["AI", "ai"], "duplicate topic 'ai' (matches 'AI')"),
+            (["AI", "AI"], "duplicate topic 'AI'"),
+            (["US politics", "us  politics"], "duplicate topic 'us  politics' (matches 'US politics')"),
+        ):
+            found = problems({**base, "stories": [story(0, topics=bad_topics)]}, CANDIDATES)
+            self.assertTrue(any(expect in p for p in found), f"{bad_topics!r} -> {found!r}")
 
 
 # The same event from three outlets: the FT's report is paywalled, the BBC's free, an FT Edit piece unlocked.
