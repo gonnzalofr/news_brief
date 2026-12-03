@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from html import escape
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .feeds import PAYWALLED, UNLOCKED
@@ -20,17 +21,24 @@ TWEAK_FONTS_URL = (
     "&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400&display=swap"
 )
 
-CSS = """
+THEME_LIGHT = "#faf7f2"
+THEME_DARK = "#161513"
+
+CSS = f"""
 /* Layout: one centred reading column, 720px; the nameplate, the lead, then a hairline index. */
-:root {
+:root {{
   --font-display: "EB Garamond", Garamond, "Times New Roman", serif;
   --font-body: "EB Garamond", Garamond, "Times New Roman", serif;
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   --scale: 1; --density: 1; --motion: 1; --weight-head: 500; --accent-h: 183;
-  --bg: #ffffff; --ink: #1b1d1e; --ink-2: #3b4447; --muted: #5d6a6e; --line: #d5dbdc; --empty: #c9d1d3;
-  --accent: hsl(var(--accent-h) 42% 32%); --flash: hsl(var(--accent-h) 30% 92%);
-  --s-lead: calc(54px * var(--scale)); --s-head: calc(25px * var(--scale)); --s-body: calc(18px * var(--scale));
-  --s-meta: calc(15px * var(--scale)); --s-plate: calc(34px * var(--scale));
+  --bg: {THEME_LIGHT}; --surface: #f2ede4; --ink: #1c1a17; --ink-2: #413c35; --muted: #6a6258;
+  --visited: #524c44; --line: #ddd5c9; --empty: #cfc6b8;
+  --accent: hsl(var(--accent-h) 42% 32%); --flash: hsl(var(--accent-h) 34% 88%);
+  --s-lead: calc(clamp(34px, 7.5vw, 54px) * var(--scale));
+  --s-head: calc(clamp(21px, 4.2vw, 25px) * var(--scale));
+  --s-body: calc(18px * var(--scale));
+  --s-meta: calc(15px * var(--scale));
+  --s-plate: calc(clamp(20px, 5vw, 34px) * var(--scale));
   --row: calc(22px * var(--density)); --section: calc(56px * var(--density)); --num-col: 56px;
   /* The outlet beside each headline: free to read, opened by the reader's subscription (FT Edit), paywalled. */
   --src-size: calc(11px * var(--scale)); --src-track: 0.12em; --src-ink: var(--ink-2); --src-line: var(--line);
@@ -38,107 +46,216 @@ CSS = """
   /* The Auto / Light / Dark switch, top right of every page. */
   --theme-size: 11px; --theme-track: 0.14em; --theme-ink: var(--muted); --theme-on: var(--ink); --theme-line: var(--line);
   color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #121516; --ink: #e4e8e9; --ink-2: #c0c8ca; --muted: #8c989b; --line: #283033; --empty: #3a4447;
-    --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 20% 18%); color-scheme: dark;
-  }
-}
-:root[data-theme="dark"] {
-  --bg: #121516; --ink: #e4e8e9; --ink-2: #c0c8ca; --muted: #8c989b; --line: #283033; --empty: #3a4447;
-  --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 20% 18%); color-scheme: dark;
-}
-@media (max-width: 560px) {
-  :root { --s-lead: calc(40px * var(--scale)); --s-head: calc(23px * var(--scale)); --s-plate: calc(22px * var(--scale)); --num-col: 38px; }
-}
-* { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: var(--s-body); line-height: 1.5;
-  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-a { color: inherit; }
-a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.sheet { max-width: 720px; margin: 0 auto; padding-block: calc(64px * var(--density)) calc(72px * var(--density)); }
+}}
+@media (prefers-color-scheme: dark) {{
+  :root:not([data-theme="light"]) {{
+    --bg: {THEME_DARK}; --surface: #211f1c; --ink: #ebe6dc; --ink-2: #c8c1b5; --muted: #989083;
+    --visited: #b5aea2; --line: #302c26; --empty: #433e36;
+    --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 24% 21%); color-scheme: dark;
+  }}
+}}
+:root[data-theme="dark"] {{
+  --bg: {THEME_DARK}; --surface: #211f1c; --ink: #ebe6dc; --ink-2: #c8c1b5; --muted: #989083;
+  --visited: #b5aea2; --line: #302c26; --empty: #433e36;
+  --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 24% 21%); color-scheme: dark;
+}}
+@media (max-width: 560px) {{
+  :root {{ --num-col: 38px; }}
+}}
+* {{ box-sizing: border-box; }}
+html {{ -webkit-text-size-adjust: 100%; }}
+body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: var(--s-body); line-height: 1.5;
+  font-feature-settings: "kern" 1, "liga" 1; font-kerning: normal;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }}
+a {{ color: inherit; }}
+a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+.skip {{ position: absolute; left: -9999px; top: max(12px, env(safe-area-inset-top, 0px)); z-index: 20;
+  padding: 8px 14px; background: var(--bg); color: var(--ink); border: 1px solid var(--accent); border-radius: 2px;
+  font: 500 13px/1.2 var(--font-ui); text-decoration: none; }}
+.skip:focus {{ left: max(16px, env(safe-area-inset-left, 0px)); }}
+.sheet {{ max-width: 720px; margin: 0 auto;
+  padding-top: max(calc(64px * var(--density)), calc(68px + env(safe-area-inset-top, 0px)));
+  padding-bottom: calc(72px * var(--density)); }}
 
-.plate { text-align: center; display: grid; gap: 10px; margin-bottom: var(--section); }
-.plate .k { font-family: var(--font-display); font-size: 13px; letter-spacing: 0.5em; text-transform: uppercase; color: var(--muted); padding-left: 0.5em; }
-.plate .n { font-family: var(--font-display); font-weight: 400; margin: 0; font-size: var(--s-plate); letter-spacing: 0.62em; text-transform: uppercase; padding-left: 0.62em; line-height: 1.2; }
-.plate .by { font-style: italic; font-size: 16px; color: var(--muted); }
-.key { display: inline-flex; gap: 8px; align-items: center; justify-content: center; font-style: italic; font-size: 14px; color: var(--muted); margin-top: 6px; }
-@media (max-width: 560px) { .plate .n { letter-spacing: 0.4em; padding-left: 0.4em; } }
+.plate {{ text-align: center; display: grid; gap: 10px; margin-bottom: calc(var(--section) * 0.72); }}
+.archive .plate {{ margin-bottom: var(--section); }}
+.plate .k {{ font-family: var(--font-display); font-size: 15px; letter-spacing: 0.42em; font-variant-caps: all-small-caps;
+  color: var(--muted); padding-left: 0.42em; }}
+.plate .n {{ font-family: var(--font-display); font-weight: 400; margin: 0; font-size: var(--s-plate);
+  letter-spacing: 0.62em; text-transform: uppercase; padding-left: 0.62em; line-height: 1.2; }}
+.plate .by {{ font-style: italic; font-size: 16px; color: var(--muted); font-variant-numeric: tabular-nums; }}
+.key {{ display: inline-flex; gap: 8px; align-items: center; justify-content: center; font-style: italic; font-size: 14px; color: var(--muted); margin-top: 4px; }}
+@media (max-width: 560px) {{ .plate .n {{ letter-spacing: 0.34em; padding-left: 0.34em; }} }}
+@media (max-width: 400px) {{ .plate .n {{ letter-spacing: 0.24em; padding-left: 0.24em; }} }}
 
-.meter { display: inline-flex; gap: 3px; align-items: flex-end; vertical-align: -1px; }
-.meter i { width: 3px; height: 12px; background: var(--empty); display: block; }
-.meter i.on { background: var(--ink); }
-.meter.lg { gap: 4px; }
-.meter.lg i { width: 4px; height: 16px; }
+.bar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 9px; margin-bottom: calc(var(--section) * 0.68); }}
+.bar[hidden] {{ display: none; }}
+.jump {{ display: flex; flex-wrap: wrap; align-items: center; font-size: var(--s-meta); font-style: italic; color: var(--muted); }}
+.jump a {{ text-decoration: none; color: var(--ink-2); }}
+.jump a:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }}
+.jump .sep {{ color: var(--muted); margin-inline: 0.55em; font-style: normal; }}
+.impact {{ display: inline-flex; border: 1px solid var(--line); border-radius: 2px; margin-left: auto; }}
+.impact[hidden] {{ display: none; }}
+.impact button {{ font: 500 var(--theme-size)/1 var(--font-body); letter-spacing: 0.1em; font-variant-caps: all-small-caps;
+  color: var(--muted); background: none; border: 0; padding: 6px 10px; min-height: 28px; cursor: pointer; }}
+.impact button + button {{ border-left: 1px solid var(--line); }}
+.impact button[aria-pressed="true"] {{ color: var(--ink); background: var(--surface); }}
+.impact button:hover {{ color: var(--ink); }}
 
-.notice { border-top: 1px solid var(--ink); border-bottom: 1px solid var(--line); padding-block: 14px; margin-bottom: var(--section); font-size: var(--s-meta); color: var(--ink-2); }
-.notice p { margin: 0; }
-.notice details { margin-top: 6px; color: var(--muted); }
-.notice summary { cursor: pointer; font-style: italic; }
-.notice ul { margin: 6px 0 0; padding-left: 18px; }
+.filter-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  margin-bottom: calc(var(--section) * 0.48); font-size: var(--s-meta); color: var(--muted); }}
+.bar + .filter-bar {{ margin-top: calc(var(--section) * -0.42); }}
+.filter-bar[hidden] {{ display: none; }}
+.pill {{ display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--accent); border-radius: 2px;
+  background: var(--surface); color: var(--accent); font: 500 calc(var(--s-meta) - 2px)/1.2 var(--font-body);
+  letter-spacing: 0.08em; font-variant-caps: all-small-caps; cursor: pointer; }}
+.pill[hidden] {{ display: none; }}
+.pill:hover {{ background: var(--bg); }}
+.filter-count {{ font-style: italic; font-variant-numeric: tabular-nums; }}
+.link-btn {{ background: none; border: 0; padding: 0; font: inherit; color: var(--accent); text-decoration: underline;
+  text-underline-offset: 3px; cursor: pointer; }}
 
-.lead { scroll-margin-top: 24px; }
-.lead .top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 12px; }
-.lead .meta { font-style: italic; color: var(--accent); font-size: 16px; }
-.lead h2 { font-family: var(--font-display); font-weight: 400; font-size: var(--s-lead); line-height: 1.08; letter-spacing: -0.01em; margin: 0 0 18px; text-wrap: balance; }
-.lead p { font-size: calc(var(--s-body) + 2px); line-height: 1.55; margin: 0; max-width: 60ch; }
-h2 a, h3 a { text-decoration: none; }
-h2 a:hover, h3 a:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.meter {{ display: inline-flex; gap: 3px; align-items: flex-end; vertical-align: -1px; }}
+.meter i {{ width: 3px; height: 12px; background: var(--empty); display: block; }}
+.meter i.on {{ background: var(--ink); }}
+.meter.lg {{ gap: 4px; }}
+.meter.lg i {{ width: 4px; height: 16px; }}
 
-.rel { margin-top: 10px; font-size: var(--s-meta); color: var(--muted); display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; }
-.topics { font-size: calc(var(--s-meta) - 3px); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-2); }
-.topics span + span::before { content: " · "; color: var(--muted); letter-spacing: 0; }
-.see, .when { font-style: italic; }
-.src { display: inline-block; vertical-align: 0.22em; margin-left: 0.45em; padding: 0.3em 0.55em 0.22em; line-height: 1; white-space: nowrap;
+.notice {{ border-top: 1px solid var(--ink); border-bottom: 1px solid var(--line); padding-block: 14px; margin-bottom: var(--section); font-size: var(--s-meta); color: var(--ink-2); }}
+.notice p {{ margin: 0; }}
+.notice details {{ margin-top: 6px; color: var(--muted); }}
+.notice summary {{ cursor: pointer; font-style: italic; }}
+.notice ul {{ margin: 6px 0 0; padding-left: 18px; }}
+
+.lead {{ scroll-margin-top: 24px; }}
+.lead[hidden] {{ display: none; }}
+.lead .top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 12px; }}
+.lead .top .src {{ margin-left: 0; vertical-align: 0; }}
+.lead .top .mark {{ margin-left: auto; }}
+.lead .meta {{ font-style: italic; color: var(--accent); font-size: 16px; }}
+.lead h2 {{ font-family: var(--font-display); font-weight: 400; font-size: var(--s-lead); line-height: 1.08; letter-spacing: -0.01em; margin: 0 0 18px; text-wrap: balance; }}
+.lead p {{ font-size: calc(var(--s-body) + 2px); line-height: 1.55; margin: 0; max-width: 60ch; }}
+h2 a, h3 a {{ text-decoration: none; }}
+h2 a:hover, h3 a:hover {{ text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }}
+h2 a:visited, h3 a:visited, .sub a:visited {{ color: var(--visited); }}
+.see a[target="_blank"]:visited {{ color: var(--visited); }}
+
+.rel {{ margin-top: 10px; font-size: var(--s-meta); color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }}
+.topics {{ font-size: calc(var(--s-meta) - 1px); letter-spacing: 0.08em; font-variant-caps: all-small-caps; color: var(--ink-2);
+  display: inline-flex; flex-wrap: wrap; align-items: baseline; }}
+.topics .sep {{ color: var(--muted); letter-spacing: 0; margin-inline: 0.42em; }}
+.topic {{ background: none; border: 0; padding: 0; font: inherit; letter-spacing: inherit; font-variant-caps: inherit;
+  color: inherit; cursor: pointer; text-decoration: none; }}
+.topic:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }}
+.topic[aria-pressed="true"] {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }}
+.see, .when {{ font-style: italic; }}
+time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; }}
+.src {{ display: inline-block; vertical-align: 0.22em; margin-left: 0.45em; padding: 0.3em 0.55em 0.22em; line-height: 1; white-space: nowrap;
   font-family: var(--font-body); font-style: normal; font-weight: 500; font-size: var(--src-size); letter-spacing: var(--src-track);
-  text-transform: uppercase; color: var(--src-ink); border: 1px solid var(--src-line); border-radius: 2px; }
-.src.open { color: var(--src-open); border-color: var(--src-open); }
-.src.shut { color: var(--src-shut); border-style: dashed; }
-.lead h2 .src { vertical-align: 0.55em; font-size: calc(var(--src-size) + 1px); }
-.see a { color: var(--accent); text-decoration: none; }
-.see a:hover { text-decoration: underline; }
+  text-transform: uppercase; color: var(--src-ink); border: 1px solid var(--src-line); border-radius: 2px; }}
+.src.open {{ color: var(--src-open); border-color: var(--src-open); }}
+.src.shut {{ color: var(--src-shut); border-style: dashed; }}
+.see a {{ color: var(--accent); text-decoration: none; }}
+.see a:hover {{ text-decoration: underline; }}
 
-.idx { margin-top: var(--section); border-top: 1px solid var(--ink); }
-.item { display: grid; grid-template-columns: var(--num-col) minmax(0, 1fr); gap: 0 16px; padding-block: var(--row); border-bottom: 1px solid var(--line);
-  scroll-margin-top: 24px; transition: background-color calc(900ms * var(--motion)) ease-out; }
-.item .no { font-style: italic; font-size: 15px; color: var(--muted); padding-top: 4px; display: grid; gap: 8px; align-content: start; }
-.item h3 { font-family: var(--font-display); font-weight: var(--weight-head); font-size: var(--s-head); line-height: 1.25; margin: 0 0 6px; text-wrap: balance; }
-.item p { margin: 0; font-size: var(--s-body); line-height: 1.5; color: var(--ink-2); }
-.item:target, .lead:target { background-color: var(--flash); }
-@media (max-width: 560px) { .item { gap: 0 10px; } }
+.mark {{ display: inline-flex; align-items: center; justify-content: center; cursor: pointer; position: relative; color: var(--muted); }}
+.mark[hidden] {{ display: none; }}
+.mark input {{ position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }}
+.mark span {{ width: 15px; height: 15px; border: 1px solid var(--line); border-radius: 2px; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; transition: border-color calc(200ms * var(--motion)), background-color calc(200ms * var(--motion)); }}
+.mark span::after {{ content: ""; width: 8px; height: 4px; border-left: 1.5px solid var(--bg); border-bottom: 1.5px solid var(--bg);
+  transform: rotate(-45deg) translate(1px, -1px); opacity: 0; }}
+.mark:hover span {{ border-color: var(--accent); }}
+.mark input:focus-visible + span {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+.mark input:checked + span {{ background: var(--accent); border-color: var(--accent); }}
+.mark input:checked + span::after {{ opacity: 1; }}
+.lead.is-read h2, .lead.is-read p, .item.is-read h3, .item.is-read p {{ opacity: 0.56; transition: opacity calc(240ms * var(--motion)); }}
 
-.sub { margin-top: var(--section); display: grid; gap: 8px; }
-.sub h2 { font-family: var(--font-display); font-style: italic; font-weight: 400; font-size: 18px; color: var(--muted); margin: 0 0 4px; }
-.sub ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: var(--s-body); line-height: 1.45; }
-.sub a { text-decoration-color: var(--line); text-underline-offset: 3px; }
-.sub .w { color: var(--muted); }
-.sub .t { font-style: italic; color: var(--muted); font-size: var(--s-meta); white-space: nowrap; }
-.empty { font-style: italic; color: var(--muted); text-align: center; }
+@keyframes target-flash {{
+  0% {{ background-color: var(--flash); }}
+  35% {{ background-color: var(--flash); }}
+  100% {{ background-color: transparent; }}
+}}
 
-.foot { margin-top: var(--section); text-align: center; font-style: italic; font-size: 15px; color: var(--muted); display: grid; gap: 10px; }
-.foot p { margin: 0; }
-.foot nav { display: flex; justify-content: center; gap: 20px; flex-wrap: wrap; font-style: normal; }
-.foot nav a { color: var(--accent); text-decoration: none; }
-.foot nav a:hover { text-decoration: underline; }
+.idx {{ margin-top: var(--section); border-top: 1px solid var(--ink); scroll-margin-top: 24px; }}
+.idx[hidden] {{ display: none; }}
+.sheet.is-lead-hidden .idx {{ margin-top: 0; }}
+.item {{ display: grid; grid-template-columns: var(--num-col) minmax(0, 1fr); gap: 0 16px; padding-block: var(--row); border-bottom: 1px solid var(--line);
+  scroll-margin-top: 24px; }}
+.item[hidden] {{ display: none; }}
+.item .no {{ font-style: italic; font-size: 15px; color: var(--muted); padding-top: 4px; display: grid; gap: 8px; align-content: start; justify-items: start;
+  font-variant-numeric: tabular-nums; }}
+.item h3 {{ font-family: var(--font-display); font-weight: var(--weight-head); font-size: var(--s-head); line-height: 1.25; margin: 0 0 6px; text-wrap: balance; }}
+.item p {{ margin: 0; font-size: var(--s-body); line-height: 1.5; color: var(--ink-2); }}
+.item:target, .lead:target {{ animation: target-flash calc(2400ms * var(--motion)) ease-out 1; }}
+@media (max-width: 560px) {{ .item {{ gap: 0 10px; }} }}
 
-.theme { position: absolute; top: 14px; right: max(16px, env(safe-area-inset-right, 0px)); display: flex; border: 1px solid var(--theme-line); border-radius: 2px; }
-.theme[hidden] { display: none; }
-.theme button { font: 500 var(--theme-size)/1 var(--font-body); letter-spacing: var(--theme-track); text-transform: uppercase; color: var(--theme-ink);
-  background: none; border: 0; padding: 7px 9px 6px; min-height: 28px; cursor: pointer; }
-.theme button + button { border-left: 1px solid var(--theme-line); }
-.theme button[aria-pressed="true"] { color: var(--theme-on); background: var(--theme-line); }
-.theme button:hover { color: var(--theme-on); }
-.theme button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sub {{ margin-top: var(--section); display: grid; gap: 8px; scroll-margin-top: 24px; }}
+.sub h2 {{ font-family: var(--font-display); font-style: italic; font-weight: 400; font-size: 18px; color: var(--muted); margin: 0 0 4px; }}
+.sub ul {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: var(--s-body); line-height: 1.45; }}
+.sub a {{ text-decoration-color: var(--line); text-underline-offset: 3px; }}
+.sub .w {{ color: var(--muted); }}
+.sub .t {{ font-style: italic; color: var(--muted); font-size: var(--s-meta); white-space: nowrap; }}
+.empty {{ font-style: italic; color: var(--muted); text-align: center; }}
+.filter-empty[hidden] {{ display: none; }}
 
-.archive ol { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ink); }
-.archive li a { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 4px 16px; padding-block: 14px; border-bottom: 1px solid var(--line); text-decoration: none; }
-.archive .d { font-style: italic; color: var(--muted); }
-.archive li a:hover .h { text-decoration: underline; }
-@media (max-width: 560px) { .archive li a { grid-template-columns: minmax(0, 1fr); } }
+.foot {{ margin-top: var(--section); text-align: center; font-style: italic; font-size: 15px; color: var(--muted); display: grid; gap: 10px; }}
+.foot p {{ margin: 0; }}
+.foot nav {{ display: flex; justify-content: center; gap: 20px; flex-wrap: wrap; font-style: normal; }}
+.foot nav a {{ color: var(--accent); text-decoration: none; }}
+.foot nav a:hover {{ text-decoration: underline; }}
 
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
+.theme {{ position: absolute; top: max(14px, calc(env(safe-area-inset-top, 0px) + 6px)); right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; border: 1px solid var(--theme-line); border-radius: 2px; }}
+.theme[hidden] {{ display: none; }}
+.theme button {{ font: 500 var(--theme-size)/1 var(--font-body); letter-spacing: var(--theme-track); text-transform: uppercase; color: var(--theme-ink);
+  background: none; border: 0; padding: 7px 9px 6px; min-height: 28px; cursor: pointer; }}
+.theme button + button {{ border-left: 1px solid var(--theme-line); }}
+.theme button[aria-pressed="true"] {{ color: var(--theme-on); background: var(--surface); }}
+.theme button:hover {{ color: var(--theme-on); }}
+.theme button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+
+.archive ol {{ list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ink); }}
+.archive li a {{ display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 4px 16px; padding-block: 14px; border-bottom: 1px solid var(--line); text-decoration: none; }}
+.archive .d {{ font-style: italic; color: var(--muted); }}
+.archive li a:hover .h {{ text-decoration: underline; }}
+@media (max-width: 560px) {{ .archive li a {{ grid-template-columns: minmax(0, 1fr); }} }}
+
+@media (max-width: 560px), (pointer: coarse) {{
+  .theme button {{ min-height: 40px; padding: 10px 11px; }}
+  .rel {{ align-items: center; row-gap: 0; }}
+  .see a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 2px; }}
+  .foot nav a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 6px; }}
+  .jump a, .impact button, .pill, .topic {{ display: inline-flex; align-items: center; min-height: 40px; }}
+  .mark {{ min-width: 40px; min-height: 40px; margin-left: -12px; }}
+  .lead .top .mark {{ margin-left: auto; margin-right: -12px; }}
+}}
+
+@media (prefers-reduced-motion: reduce) {{
+  * {{ animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }}
+}}
+
+@media print {{
+  @page {{ margin: 16mm 18mm; }}
+  :root, :root[data-theme="dark"] {{
+    --bg: #ffffff; --surface: #ffffff; --ink: #111111; --ink-2: #2c2c2c; --muted: #555555;
+    --visited: #111111; --line: #cccccc; --empty: #dddddd; --accent: #111111; --flash: transparent;
+  }}
+  body {{ background: #ffffff !important; color: #111111 !important; padding: 0; font-size: 11pt; line-height: 1.45; }}
+  .sheet {{ max-width: none; padding-block: 0; }}
+  .theme, .skip, .bar, .filter-bar, .filter-empty, .mark, .tw, .foot nav, .notice details {{ display: none !important; }}
+  .plate {{ margin-bottom: 24pt; }}
+  .lead, .item, .sub li, .plate {{ break-inside: avoid; page-break-inside: avoid; }}
+  .sub h2 {{ break-after: avoid; page-break-after: avoid; }}
+  .lead[hidden] {{ display: block !important; }}
+  .idx[hidden] {{ display: block !important; }}
+  .item[hidden] {{ display: grid !important; }}
+  .lead.is-read h2, .lead.is-read p, .item.is-read h3, .item.is-read p {{ opacity: 1 !important; }}
+  .meter i {{ print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
+  .src {{ border-color: #999999; color: #222222; }}
+  a {{ text-decoration: none; }}
+}}
 """
 
 # The tweaks bar: development only (BRIEF_TWEAKS=1). Each control writes one custom property.
@@ -214,12 +331,38 @@ def e(text: object) -> str:
     return escape(str(text), quote=True)
 
 
+def safe_url(url: object) -> str:
+    """Allow only http(s) URLs with a host; return "" for anything else (blocks javascript:, data:, etc.)."""
+    if not isinstance(url, str):
+        return ""
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return ""
+    return cleaned
+
+
+def _ext_link(url: object, text: object) -> str:
+    href = safe_url(url)
+    if not href:
+        return e(text)
+    return f'<a href="{e(href)}" target="_blank" rel="noopener">{e(text)}</a>'
+
+
 def _local(iso: str, tz: ZoneInfo) -> datetime:
     return datetime.fromisoformat(iso).astimezone(tz)
 
 
 def _when(iso: str, tz: ZoneInfo) -> str:
     return _local(iso, tz).strftime("%a %H:%M")
+
+
+def _time(iso: str, tz: ZoneInfo, cls: str = "") -> str:
+    dt = _local(iso, tz)
+    c = f' class="{cls}"' if cls else ""
+    return f'<time{c} datetime="{e(dt.isoformat(timespec="seconds"))}">{e(dt.strftime("%a %H:%M"))}</time>'
 
 
 def _long_date(d: date) -> str:
@@ -249,30 +392,44 @@ def src(label: str, access: str) -> str:
     return f'<span class="src{kind}"{title}>{e(label)}</span>'
 
 
+def _read_box(s: Story) -> str:
+    return (
+        f'<label class="mark" title="Mark as read" hidden>'
+        f'<input type="checkbox" data-read="{e(s.id)}" aria-label="Mark as read: {e(s.headline)}">'
+        '<span aria-hidden="true"></span></label>'
+    )
+
+
 def _also(s: Story) -> str:
     """The other reports of a story, one name per outlet: "Guardian, CNBC (1, 2), FT · paywalled"."""
-    link = lambda url, text: f'<a href="{e(url)}" target="_blank" rel="noopener">{e(text)}</a>'  # noqa: E731
     groups: dict[str, list[str]] = {}
     for a in s.also:
-        groups.setdefault(a.label, []).append(a.url)
+        href = safe_url(a.url)
+        if href:
+            groups.setdefault(a.label, []).append(href)
     return ", ".join(
-        link(urls[0], name) if len(urls) == 1 else f"{e(name)} ({', '.join(link(u, str(n)) for n, u in enumerate(urls, 1))})"
+        _ext_link(urls[0], name) if len(urls) == 1 else f"{e(name)} ({', '.join(_ext_link(u, str(n)) for n, u in enumerate(urls, 1))})"
         for name, urls in groups.items()
     )
 
 
-def _rel(i: int, stories: list[Story], links: list[list[int]]) -> str:
+def _rel(i: int, stories: list[Story], links: list[list[int]], prefix: str = "") -> str:
     s = stories[i]
-    parts = []
+    parts = [prefix] if prefix else []
     if s.topics:
-        parts.append('<span class="topics">' + "".join(f"<span>{e(t)}</span>" for t in s.topics) + "</span>")
+        btns = '<span class="sep" aria-hidden="true">·</span>'.join(
+            f'<button type="button" class="topic" data-topic="{e(t.lower())}" aria-pressed="false">{e(t)}</button>'
+            for t in s.topics
+        )
+        parts.append(f'<span class="topics">{btns}</span>')
     if links[i]:
         refs = ", ".join(
             f'<a href="#s{j + 1}" title="{e(stories[j].headline)}">#{j + 1:02d} {e(_short(stories[j]))}</a>' for j in links[i]
         )
         parts.append(f'<span class="see">Also here: {refs}</span>')
-    if s.also:
-        parts.append(f'<span class="see">Also reported by {_also(s)}</span>')
+    also_html = _also(s)
+    if also_html:
+        parts.append(f'<span class="see">Also reported by {also_html}</span>')
     return f'<div class="rel">{"".join(parts)}</div>' if parts else ""
 
 
@@ -295,7 +452,7 @@ THEME_SWITCH = """
 </div>
 <script>
 (() => {
-  const root = document.documentElement, KEY = "%s", COLOR = {light: "#ffffff", dark: "#121516"};
+  const root = document.documentElement, KEY = "%s", COLOR = {light: "%s", dark: "%s"};
   const box = document.querySelector(".theme"), metas = document.querySelectorAll('meta[name="theme-color"]');
   const show = () => {
     const now = root.dataset.theme || "auto";
@@ -313,7 +470,106 @@ THEME_SWITCH = """
   show();
 })();
 </script>
-""" % THEME_KEY
+""" % (THEME_KEY, THEME_LIGHT, THEME_DARK)
+
+# Progressive reading UX on brief pages: topic filter, high-impact quick-scan, and per-brief read marks.
+READER_JS = """
+<script>
+(() => {
+  const main = document.querySelector("[data-brief-date]");
+  if (!main) return;
+  const stories = [...main.querySelectorAll("[data-story]")];
+  if (!stories.length) return;
+  const idx = main.querySelector(".idx");
+  const bar = main.querySelector(".bar");
+  const impactBox = main.querySelector(".impact");
+  const filterBar = main.querySelector(".filter-bar");
+  const pill = main.querySelector("[data-clear-topic]");
+  const countEl = main.querySelector(".filter-count");
+  const emptyEl = main.querySelector(".filter-empty");
+  const READ_KEY = "brief-read:" + main.dataset.briefDate;
+  let read = new Set();
+  try {
+    const raw = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
+    if (Array.isArray(raw)) read = new Set(raw.filter(x => typeof x === "string"));
+  } catch (e) {}
+  for (const label of main.querySelectorAll(".mark")) {
+    const cb = label.querySelector("input[data-read]");
+    const art = label.closest("[data-story]");
+    if (!cb || !art) continue;
+    cb.checked = read.has(cb.dataset.read);
+    art.classList.toggle("is-read", cb.checked);
+    label.hidden = false;
+    cb.addEventListener("change", () => {
+      if (cb.checked) read.add(cb.dataset.read); else read.delete(cb.dataset.read);
+      art.classList.toggle("is-read", cb.checked);
+      try { read.size ? localStorage.setItem(READ_KEY, JSON.stringify([...read])) : localStorage.removeItem(READ_KEY); } catch (e) {}
+    });
+  }
+  let activeTopic = "", activeLabel = "", highOnly = false;
+  const apply = () => {
+    let shown = 0, idxShown = 0;
+    for (const el of stories) {
+      const topics = [...el.querySelectorAll(".topic")].map(b => b.dataset.topic);
+      const weight = Number(el.dataset.weight || "0");
+      const ok = (!activeTopic || topics.includes(activeTopic)) && (!highOnly || weight >= 4);
+      el.hidden = !ok;
+      if (ok) {
+        shown++;
+        if (el.classList.contains("item")) idxShown++;
+      }
+    }
+    if (idx) idx.hidden = idxShown === 0;
+    const lead = main.querySelector(".lead");
+    main.classList.toggle("is-lead-hidden", Boolean(lead && lead.hidden));
+    for (const b of main.querySelectorAll(".topic")) b.setAttribute("aria-pressed", String(b.dataset.topic === activeTopic));
+    if (impactBox) {
+      for (const b of impactBox.querySelectorAll("button")) b.setAttribute("aria-pressed", String((b.dataset.impact === "high") === highOnly));
+    }
+    const filtering = Boolean(activeTopic || highOnly);
+    if (filterBar) filterBar.hidden = !filtering;
+    if (pill) {
+      pill.hidden = !activeTopic;
+      if (activeTopic) pill.textContent = "Topic: " + activeLabel + " ×";
+    }
+    if (countEl) countEl.textContent = filtering ? (shown + " of " + stories.length + (stories.length === 1 ? " story" : " stories")) : "";
+    if (emptyEl) emptyEl.hidden = shown > 0;
+  };
+  if (impactBox) {
+    if (bar) bar.hidden = false;
+    impactBox.hidden = false;
+    impactBox.addEventListener("click", ev => {
+      const btn = ev.target.closest("button[data-impact]");
+      if (!btn) return;
+      highOnly = btn.dataset.impact === "high";
+      apply();
+    });
+  }
+  main.addEventListener("click", ev => {
+    const topicBtn = ev.target.closest("button.topic");
+    if (topicBtn) {
+      const t = topicBtn.dataset.topic || "";
+      if (activeTopic === t) { activeTopic = ""; activeLabel = ""; }
+      else { activeTopic = t; activeLabel = topicBtn.textContent.trim(); }
+      apply();
+      return;
+    }
+    if (ev.target.closest("[data-clear-topic]")) { activeTopic = ""; activeLabel = ""; apply(); return; }
+    if (ev.target.closest("[data-clear-all]")) { activeTopic = ""; activeLabel = ""; highOnly = false; apply(); }
+  });
+  window.addEventListener("hashchange", () => {
+    const id = location.hash.slice(1);
+    if (!id) return;
+    const target = document.getElementById(id);
+    if (target && target.matches("[data-story]") && target.hidden) {
+      activeTopic = ""; activeLabel = ""; highOnly = false;
+      apply();
+      target.scrollIntoView();
+    }
+  });
+})();
+</script>
+"""
 
 
 def _page(title: str, body: str, tweaks: bool) -> str:
@@ -324,12 +580,14 @@ def _page(title: str, body: str, tweaks: bool) -> str:
         f"<title>{e(title)}</title>\n"
         '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">\n'
         '<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">\n<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n'
-        '<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">\n'
-        '<meta name="theme-color" content="#121516" media="(prefers-color-scheme: dark)">\n'
+        f'<meta name="theme-color" content="{THEME_LIGHT}" media="(prefers-color-scheme: light)">\n'
+        f'<meta name="theme-color" content="{THEME_DARK}" media="(prefers-color-scheme: dark)">\n'
         f"{THEME_EARLY}\n"
         '<meta name="apple-mobile-web-app-title" content="Brief">\n'
         '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n'
-        f"{fonts}\n<style>{CSS}</style>\n</head>\n<body>\n{THEME_SWITCH}{body}\n{TWEAKS if tweaks else ''}\n</body>\n</html>\n"
+        f"{fonts}\n<style>{CSS}</style>\n</head>\n<body>\n"
+        '<a class="skip" href="#content">Skip to content</a>\n'
+        f"{THEME_SWITCH}{body}\n{TWEAKS if tweaks else ''}\n</body>\n</html>\n"
     )
 
 
@@ -350,7 +608,7 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
     plate = (
         f'<header class="plate"><div class="k">{e(day.strftime("%A"))}</div><h1 class="n">Morning Brief</h1>'
         f'<div class="by">{e(frm)}{e(_long_date(day))}</div>'
-        + (f'<div class="key">{meter(3)} <span>weight, one to five</span></div>' if weighed else "")
+        + (f'<div class="key">{meter(3)} <span>weight, two to five</span></div>' if weighed else "")
         + "</header>"
     )
 
@@ -363,45 +621,89 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
             f"<details><summary>What failed</summary><ul>{items}</ul></details></section>"
         )
 
+    jumps: list[str] = []
+    if stories:
+        jumps.append('<a href="#s1">Lead</a>')
+    if len(stories) > 1:
+        jumps.append('<a href="#stories">Stories</a>')
+    if b.lines:
+        jumps.append('<a href="#also">Also</a>')
+    if b.reads:
+        jumps.append('<a href="#later">For later</a>')
+
+    controls = ""
+    if len(jumps) > 1 or weighed:
+        jump_html = (
+            '<nav class="jump" aria-label="Sections">'
+            + '<span class="sep" aria-hidden="true">·</span>'.join(jumps)
+            + "</nav>"
+            if len(jumps) > 1
+            else ""
+        )
+        impact_html = (
+            '<div class="impact" role="group" aria-label="Filter stories by weight" hidden>'
+            '<button type="button" data-impact="all" aria-pressed="true">All</button>'
+            '<button type="button" data-impact="high" aria-pressed="false">High impact (4–5)</button>'
+            "</div>"
+            if weighed
+            else ""
+        )
+        bar_hidden = " hidden" if not jump_html else ""
+        controls += f'<div class="bar"{bar_hidden}>{jump_html}{impact_html}</div>'
+    if stories:
+        controls += (
+            '<div class="filter-bar" hidden>'
+            '<button type="button" class="pill" data-clear-topic hidden aria-label="Clear topic filter"></button>'
+            '<span class="filter-count" aria-live="polite"></span>'
+            "</div>"
+        )
+
     body = ""
     if stories:
         lead = stories[0]
         meta = ", ".join(x for x in (lead.topics[0] if lead.topics else "", lead.place) if x)
         meta = f"{e(meta)} · " if meta else ""
         body += (
-            f'<article class="lead" id="s1"><div class="top">{meter(lead.weight, True)}'
-            f'<span class="meta">{meta}<span class="when">{e(_when(lead.published, tz))}</span></span></div>'
-            f'<h2><a href="{e(lead.url)}" target="_blank" rel="noopener">{e(lead.headline)}</a>{src(lead.label, lead.access)}</h2>'
+            f'<article class="lead" id="s1" data-story data-weight="{lead.weight}">'
+            f'<div class="top">{meter(lead.weight, True)}'
+            f'<span class="meta">{meta}{_time(lead.published, tz, "when")}</span>'
+            f'{src(lead.label, lead.access)}{_read_box(lead)}</div>'
+            f'<h2>{_ext_link(lead.url, lead.headline)}</h2>'
             f"<p>{e(lead.summary)}</p>{_rel(0, stories, links)}</article>"
         )
         rows = []
         for i, s in enumerate(stories[1:], 1):
-            where = " · ".join(e(x) for x in (s.place, _when(s.published, tz)) if x)
+            when_html = _time(s.published, tz)
+            where = f"{e(s.place)} · {when_html}" if s.place else when_html
             rows.append(
-                f'<article class="item" id="s{i + 1}"><div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}</div>'
-                f'<div><h3><a href="{e(s.url)}" target="_blank" rel="noopener">{e(s.headline)}</a>{src(s.label, s.access)}</h3>'
+                f'<article class="item" id="s{i + 1}" data-story data-weight="{s.weight}">'
+                f'<div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}{_read_box(s)}</div>'
+                f'<div><h3>{_ext_link(s.url, s.headline)}{src(s.label, s.access)}</h3>'
                 + (f"<p>{e(s.summary)}</p>" if s.summary else "")
-                + f'<div class="rel"><span class="when">{where}</span></div>{_rel(i, stories, links)}</div></article>'
+                + f'{_rel(i, stories, links, prefix=f"<span class=\"when\">{where}</span>")}</div></article>'
             )
         if rows:
-            body += f'<div class="idx">{"".join(rows)}</div>'
+            body += f'<div class="idx" id="stories">{"".join(rows)}</div>'
+        body += (
+            '<p class="empty filter-empty" hidden>No stories match this filter. '
+            '<button type="button" class="link-btn" data-clear-all>Show all</button></p>'
+        )
     else:
         body += '<p class="empty">Nothing new since the last brief.</p>'
 
     if b.lines:
         lis = "".join(
-            f'<li><a href="{e(x.url)}" target="_blank" rel="noopener">{e(x.text)}</a>{src(x.label, x.access)} <span class="t">{e(_when(x.published, tz))}</span></li>'
+            f'<li>{_ext_link(x.url, x.text)}{src(x.label, x.access)} {_time(x.published, tz, "t")}</li>'
             for x in b.lines
         )
-        body += f'<section class="sub"><h2>Also</h2><ul>{lis}</ul></section>'
+        body += f'<section class="sub" id="also"><h2>Also</h2><ul>{lis}</ul></section>'
     if b.reads:
         lis = "".join(
-            f'<li><a href="{e(r.url)}" target="_blank" rel="noopener">{e(r.headline)}</a>{src(r.label, r.access)} <span class="w">{e(r.note)}</span></li>'
+            f'<li>{_ext_link(r.url, r.headline)}{src(r.label, r.access)} <span class="w">{e(r.note)}</span></li>'
             for r in b.reads
         )
-        body += f'<section class="sub"><h2>{"For the weekend" if weekend else "For later"}</h2><ul>{lis}</ul></section>'
+        body += f'<section class="sub" id="later"><h2>{"For the weekend" if weekend else "For later"}</h2><ul>{lis}</ul></section>'
 
-    start, end = _local(b.window_start, tz), _local(b.window_end, tz)
     count = f"{len(stories)} {'story' if len(stories) == 1 else 'stories'}"
     by = f"Written by {e(b.writer)}." if b.writer else "Not written by a model."
     nav = []
@@ -412,22 +714,26 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
         nav.append(f'<a href="/{e(next_date)}">{e(date.fromisoformat(next_date).strftime("%A %d %b"))} ›</a>')
     foot = (
         f'<footer class="foot"><p>About {_minutes(b)} minute{"s" if _minutes(b) != 1 else ""}. {count} from {b.candidates} items, '
-        f'{e(start.strftime("%a %H:%M"))} to {e(end.strftime("%a %H:%M"))} ({e(tz.key)}). {by}</p>'
-        f'<nav>{"".join(nav)}</nav></footer>'
+        f'{_time(b.window_start, tz)} to {_time(b.window_end, tz)} ({e(tz.key)}). {by}</p>'
+        f'<nav aria-label="Brief navigation">{"".join(nav)}</nav></footer>'
     )
-    return _page(f"Morning Brief, {day.strftime('%a %d %b')}", f'<main class="sheet">{plate}{notice}{body}{foot}</main>', tweaks)
+    page_body = (
+        f'<main class="sheet" id="content" data-brief-date="{e(b.date)}">'
+        f"{plate}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}"
+    )
+    return _page(f"Morning Brief, {day.strftime('%a %d %b')}", page_body, tweaks)
 
 
 def archive_page(entries: list[tuple[str, str, int]], tweaks: bool = False) -> str:
     """entries: (date, lead headline, story count), newest first."""
     lis = "".join(
-        f'<li><a href="/{e(d)}"><span class="d">{e(date.fromisoformat(d).strftime("%a %d %b %Y"))}</span>'
-        f'<span><span class="h">{e(h)}</span> <span class="d">· {n} stories</span></span></a></li>'
+        f'<li><a href="/{e(d)}"><time class="d" datetime="{e(d)}">{e(date.fromisoformat(d).strftime("%a %d %b %Y"))}</time>'
+        f'<span><span class="h">{e(h)}</span> <span class="d">· {n} {"story" if n == 1 else "stories"}</span></span></a></li>'
         for d, h, n in entries
     )
     body = (
-        '<main class="sheet archive"><header class="plate"><div class="k">All</div><h1 class="n">Briefs</h1></header>'
+        '<main class="sheet archive" id="content"><header class="plate"><div class="k">All</div><h1 class="n">Briefs</h1></header>'
         + (f"<ol>{lis}</ol>" if lis else '<p class="empty">No briefs yet. The first one arrives at the next run.</p>')
-        + '<footer class="foot"><nav><a href="/">Latest brief</a></nav></footer></main>'
+        + '<footer class="foot"><nav aria-label="Brief navigation"><a href="/">Latest brief</a></nav></footer></main>'
     )
     return _page("Morning Brief archive", body, tweaks)
