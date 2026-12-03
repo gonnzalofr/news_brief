@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import re
 from collections import Counter
 from datetime import date
@@ -17,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import render, saved, syndication, weekly
+from . import audio, render, saved, syndication, weekly
 from .config import Config
 from .index import SearchHit, TopicEntry, TopicSummary, slugify
 from .model import Brief, digest
@@ -29,7 +30,7 @@ SOCKET_TIMEOUT = 15
 PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 
 _SCRIPT_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.DOTALL | re.IGNORECASE)
-_COMPRESSIBLE = frozenset({"application/json", "application/atom+xml", "application/feed+json", "image/svg+xml"})
+_COMPRESSIBLE = frozenset({"application/json", "application/atom+xml", "application/feed+json", "application/rss+xml", "image/svg+xml"})
 
 # The icon (tools/icons.py draws it): path -> file in brief/static, and its type.
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -120,6 +121,7 @@ def build_csp(tweaks: bool = False) -> str:
         f"script-src {hashes}; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
+        "media-src 'self'; "
         "base-uri 'none'; "
         "form-action 'self'; "
         "frame-ancestors 'none'"
@@ -452,6 +454,74 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
         def _not_found(self) -> None:
             self._send(HTTPStatus.NOT_FOUND, not_found_html, cache="no-store")
 
+        def _send_audio(self, file_path: Path, ctype: str) -> None:
+            try:
+                fh = open(file_path, "rb")
+            except OSError:
+                self._not_found()
+                return
+            with fh:
+                try:
+                    total = os.fstat(fh.fileno()).st_size
+                    etag = audio.stream_etag(fh)
+                except OSError:
+                    self._not_found()
+                    return
+                cache = "private, max-age=86400"
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self._sent = True
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self._security_headers(ctype)
+                    self.end_headers()
+                    return
+                range_hdr = self.headers.get("Range")
+                if_range = (self.headers.get("If-Range") or "").strip()
+                if if_range and if_range != etag:
+                    range_hdr = None
+                parsed_range = audio.parse_byte_range(range_hdr, total)
+                if parsed_range == "unsatisfiable":
+                    self._sent = True
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache)
+                    self._security_headers(ctype)
+                    self.end_headers()
+                    return
+                if isinstance(parsed_range, tuple):
+                    start, end = parsed_range
+                    status = HTTPStatus.PARTIAL_CONTENT
+                else:
+                    start, end = 0, max(0, total - 1)
+                    status = HTTPStatus.OK
+                length = (end - start + 1) if total > 0 else 0
+                self._sent = True
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                if status == HTTPStatus.PARTIAL_CONTENT:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache)
+                self._security_headers(ctype)
+                self.end_headers()
+                if self.command == "HEAD" or length == 0:
+                    return
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
         def _brief(self, day: str, dates: list[str] | None = None) -> None:
             brief = store.load(day)
             if brief is None:
@@ -459,7 +529,11 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 return
             all_dates = store.index.dates() if dates is None else dates
             prev, nxt = store.neighbours(day, dates=all_dates)
-            self._send(HTTPStatus.OK, weekly.with_footer_link(render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks)))
+            audio_url = audio.audio_url_for(cfg.data_dir, day)
+            self._send(
+                HTTPStatus.OK,
+                weekly.with_footer_link(render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks, audio_url=audio_url)),
+            )
 
         def _recent_briefs(self, limit: int = syndication.DEFAULT_FEED_LIMIT) -> list[Brief]:
             out: list[Brief] = []
@@ -546,6 +620,19 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             if path == "/feed.json":
                 body = syndication.json_feed(self._recent_briefs(), cfg.brief_url)
                 self._send(HTTPStatus.OK, body, "application/feed+json; charset=utf-8")
+                return
+
+            if path == "/podcast.xml":
+                xml_bytes = audio.podcast_feed(cfg.data_dir, store=store, base_url=cfg.brief_url)
+                self._send(HTTPStatus.OK, xml_bytes, "application/rss+xml; charset=utf-8")
+                return
+
+            if parsed.path.startswith("/audio/"):
+                resolved = audio.resolve_audio_file(cfg.data_dir, parsed.path[len("/audio/") :])
+                if resolved is None:
+                    self._not_found()
+                else:
+                    self._send_audio(*resolved)
                 return
 
             if path == "/":

@@ -92,6 +92,13 @@ a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outli
 .bar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 9px; margin-bottom: calc(var(--section) * 0.68); }}
 .bar[hidden] {{ display: none; }}
+.audio-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 10px; margin-bottom: calc(var(--section) * 0.52); }}
+.audio-bar + .bar {{ border-top: 0; margin-top: calc(var(--section) * -0.52); }}
+.audio-bar .audio-label {{ font-size: calc(var(--s-meta) - 1px); letter-spacing: 0.12em; font-variant-caps: all-small-caps; color: var(--muted); white-space: nowrap; }}
+.audio-bar audio {{ flex: 1 1 240px; min-width: 0; height: 34px; }}
+.audio-bar .rss-link {{ font-size: var(--s-meta); font-style: italic; color: var(--accent); text-decoration: none; white-space: nowrap; }}
+.audio-bar .rss-link:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
 .jump {{ display: flex; flex-wrap: wrap; align-items: center; font-size: var(--s-meta); font-style: italic; color: var(--muted); }}
 .jump a {{ text-decoration: none; color: var(--ink-2); }}
 .jump a:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }}
@@ -245,7 +252,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   .rel {{ align-items: center; row-gap: 0; }}
   .see a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 2px; }}
   .foot nav a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 6px; }}
-  .jump a, .impact button, .pill, .topic, .copy-md-btn, .save-btn {{ display: inline-flex; align-items: center; min-height: 40px; }}
+  .jump a, .impact button, .pill, .topic, .copy-md-btn, .save-btn, .audio-bar .rss-link {{ display: inline-flex; align-items: center; min-height: 40px; }}
   .mark {{ min-width: 40px; min-height: 40px; margin-left: -12px; }}
   .lead .top .mark {{ margin-left: auto; margin-right: -12px; }}
 }}
@@ -262,7 +269,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   }}
   body {{ background: #ffffff !important; color: #111111 !important; padding: 0; font-size: 11pt; line-height: 1.45; }}
   .sheet {{ max-width: none; padding-block: 0; }}
-  .theme, .skip, .bar, .filter-bar, .filter-empty, .mark, .save-btn, .copy-md-btn, .tw, .foot nav, .notice details {{ display: none !important; }}
+  .theme, .skip, .bar, .audio-bar, .filter-bar, .filter-empty, .mark, .save-btn, .copy-md-btn, .tw, .foot nav, .notice details {{ display: none !important; }}
   .plate {{ margin-bottom: 24pt; }}
   .lead, .item, .sub li, .plate {{ break-inside: avoid; page-break-inside: avoid; }}
   .sub h2 {{ break-after: avoid; page-break-after: avoid; }}
@@ -791,7 +798,14 @@ def _page(title: str, body: str, tweaks: bool) -> str:
     )
 
 
-def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: str | None = None, tweaks: bool = False) -> str:
+def brief_page(
+    b: Brief,
+    tz: ZoneInfo,
+    prev_date: str | None = None,
+    next_date: str | None = None,
+    tweaks: bool = False,
+    audio_url: str = "",
+) -> str:
     day = date.fromisoformat(b.date)
     weekend = day.weekday() >= 5
     stories, links = b.stories, related(b.stories)
@@ -811,6 +825,22 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
         + (f'<div class="key">{meter(3)} <span>weight, two to five</span></div>' if weighed else "")
         + "</header>"
     )
+
+    audio_bar = ""
+    if audio_url:
+        cleaned_audio = audio_url.strip()
+        if cleaned_audio.startswith("/audio/") and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned_audio):
+            safe_audio = cleaned_audio
+        else:
+            safe_audio = safe_url(cleaned_audio)
+        if safe_audio:
+            audio_bar = (
+                '<section class="audio-bar" aria-label="Morning audio briefing">'
+                '<span class="audio-label">Listen</span>'
+                f'<audio controls preload="none" src="{e(safe_audio)}"></audio>'
+                '<a class="rss-link" href="/podcast.xml">Podcast RSS</a>'
+                "</section>"
+            )
 
     notice = ""
     if not b.writer and stories:
@@ -924,7 +954,7 @@ def brief_page(b: Brief, tz: ZoneInfo, prev_date: str | None = None, next_date: 
     )
     page_body = (
         f'<main class="sheet" id="content" data-brief-date="{e(b.date)}">'
-        f"{plate}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}{SAVE_JS if (stories or b.reads) else ''}"
+        f"{plate}{audio_bar}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}{SAVE_JS if (stories or b.reads) else ''}"
     )
     return _page(f"Morning Brief, {day.strftime('%a %d %b')}", page_body, tweaks)
 

@@ -14,7 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import config, external, feeds, job, notify, render, saved, scheduler, server, weekly
+from . import audio, config, external, feeds, job, notify, render, saved, scheduler, server, weekly
 from .model import Brief, digest
 from .store import Store
 
@@ -86,6 +86,11 @@ def _parser() -> argparse.ArgumentParser:
 
     saved.register_cli(sub)
 
+    aud = sub.add_parser("audio", help="compile a spoken script or synthesise a daily audio briefing")
+    aud.add_argument("date", nargs="?", type=_day, metavar="YYYY-MM-DD", help="the day to synthesise; the latest brief by default")
+    aud.add_argument("--script-only", action="store_true", help="print the compiled spoken script without calling TTS")
+    aud.add_argument("--force", action="store_true", help="overwrite existing audio for this date")
+
     sample = sub.add_parser("sample", help="render samples/sample-brief.json to a file, with no network")
     sample.add_argument("--out", default="sample.html")
     sample.add_argument("--tweaks", action="store_true", help="include the tweaks bar")
@@ -141,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         return weekly.dispatch(cfg, store, args)
     if args.cmd == "saved":
         return saved.cli_saved(cfg, args)
+    if args.cmd == "audio":
+        return _audio(cfg, store, args)
     return _serve(cfg, store)
 
 
@@ -384,6 +391,26 @@ def _export(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
         print(f"No brief for {args.date}." if args.date else "No brief yet.", file=sys.stderr)
         return 1
     sys.stdout.write(format_markdown(brief, cfg.tz, cfg.brief_url))
+    return 0
+
+
+def _audio(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
+    brief = store.load(args.date) if args.date else store.latest()
+    if brief is None:
+        print(f"No brief for {args.date}." if args.date else "No brief yet.", file=sys.stderr)
+        return 1
+    try:
+        result = audio.generate_audio(brief, cfg, script_only=args.script_only, force=args.force)
+    except audio.AudioError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.script_only:
+        sys.stdout.write(result.script)
+        return 0
+    meta = result.meta or {}
+    dur = audio.format_itunes_duration(int(meta.get("duration_seconds", 0)))
+    status = "already exists at" if result.skipped else "wrote"
+    print(f"{result.date}: {status} {result.audio_path} ({meta.get('bytes', 0)} bytes, ~{dur})")
     return 0
 
 
