@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # The outlets and their feeds. SOURCES_FILE points at another copy to change them without a rebuild.
 DEFAULT_SOURCES = Path(__file__).resolve().parent / "sources.toml"
@@ -65,9 +65,13 @@ def _time(value: str) -> time:
 
 
 def _https(url: object, where: str) -> str:
-    if not isinstance(url, str) or urlsplit(url.strip()).scheme not in {"https", "http"}:
+    if not isinstance(url, str):
         raise ConfigError(f"{where} must be a feed URL, got {url!r}")
-    return url.strip()
+    cleaned = url.strip()
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in {"https", "http"} or not parts.netloc or not parts.hostname:
+        raise ConfigError(f"{where} must be a feed URL, got {url!r}")
+    return cleaned
 
 
 def load_sources(path: Path) -> tuple[Source, ...]:
@@ -111,8 +115,12 @@ def load(env: dict[str, str] | None = None) -> Config:
     get = lambda key, default="": (env.get(key) or default).strip()  # noqa: E731 - an empty value counts as unset
 
     ntfy_url = get("NTFY_URL")
-    if ntfy_url and not urlsplit(ntfy_url).path.strip("/"):
-        raise ConfigError("NTFY_URL must name a topic: https://ntfy.sh/<topic>")
+    if ntfy_url:
+        parts = urlsplit(ntfy_url)
+        if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
+            raise ConfigError(f"NTFY_URL must be an http(s) URL, got {ntfy_url!r}")
+        if not parts.path.strip("/"):
+            raise ConfigError("NTFY_URL must name a topic: https://ntfy.sh/<topic>")
     effort = get("ANTHROPIC_EFFORT", "medium")
     if effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise ConfigError(f"ANTHROPIC_EFFORT must be low, medium, high, xhigh or max, got {effort!r}")
@@ -123,9 +131,16 @@ def load(env: dict[str, str] | None = None) -> Config:
         port = int(get("PORT", "4960"))
     except ValueError as exc:
         raise ConfigError("PORT must be a number") from exc
+    if not 0 <= port <= 65535:
+        raise ConfigError(f"PORT must be between 0 and 65535, got {port}")
+    tz_name = get("TZ", "Europe/Amsterdam")
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ConfigError(f"TZ is not a known time zone: {tz_name!r}") from exc
 
     return Config(
-        tz=ZoneInfo(get("TZ", "Europe/Amsterdam")),
+        tz=tz,
         run_at=_time(get("BRIEF_TIME", "07:00")),
         data_dir=Path(get("DATA_DIR", "./data")),
         sources=load_sources(Path(get("SOURCES_FILE")) if get("SOURCES_FILE") else DEFAULT_SOURCES),
