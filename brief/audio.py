@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import inspect
 import io
 import json
 import logging
 import os
 import re
+import struct
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import wave
@@ -24,7 +27,7 @@ from xml.etree import ElementTree as ET
 
 from .config import Config
 from .model import Brief, Story
-from .store import Store, file_lock
+from .store import Store, atomic_write_bytes, atomic_write_text, file_lock
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +41,9 @@ _FORMAT_PRIORITY: tuple[str, ...] = ("mp3", "ogg", "wav")
 WORDS_PER_MINUTE = 150
 DEFAULT_TTS_TIMEOUT = 120.0
 MAX_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap on TTS responses
+_STREAM_CHUNK_BYTES = 64 * 1024  # 64 KiB streaming chunks
+_STALE_TMP_SECONDS = 3600.0  # prune orphaned temp files older than 1 hour
+MAX_SCRIPT_CHARS = 4000  # OpenAI-compatible TTS enforces a 4,096-char ceiling
 DEFAULT_PODCAST_LIMIT = 30
 MAX_MAIN_STORIES = 7
 MAX_BODY_WORDS = 620
@@ -382,7 +388,65 @@ def _story_paragraph(intro: str, story: Story) -> str:
     return " ".join(parts)
 
 
-def compile_script(brief: Brief) -> str:
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _trim_paragraph_to_budget(paragraph: str, budget: int) -> str:
+    if len(paragraph) <= budget:
+        return paragraph
+    if budget <= 0:
+        return ""
+    sentences = _SENTENCE_SPLIT_RE.split(paragraph.strip())
+    picked: list[str] = []
+    used = 0
+    for sent in sentences:
+        add = len(sent) + (1 if picked else 0)
+        if used + add > budget:
+            break
+        picked.append(sent)
+        used += add
+    return " ".join(picked)
+
+
+def _trim_script(paragraphs: list[str], max_chars: int) -> str:
+    """Keep compiled script within `max_chars`, trimming cleanly at paragraph/sentence boundaries."""
+    full = "\n\n".join(paragraphs) + "\n"
+    if max_chars <= 0 or len(full) <= max_chars:
+        return full
+    if len(paragraphs) == 1:
+        trimmed = _trim_paragraph_to_budget(paragraphs[0], max_chars - 1)
+        if not trimmed:
+            trimmed = paragraphs[0][: max(0, max_chars - 1)].rstrip()
+        return trimmed + "\n"
+
+    opener = paragraphs[0]
+    closer = paragraphs[-1]
+    middle = paragraphs[1:-1]
+    base_len = len(opener) + len(closer) + 3  # "\n\n" + "\n"
+    if base_len > max_chars:
+        avail = max_chars - 1
+        trimmed = _trim_paragraph_to_budget(f"{opener} {closer}", avail)
+        if not trimmed:
+            trimmed = opener[:avail].rstrip()
+        return trimmed + "\n"
+
+    kept: list[str] = [opener]
+    remaining = max_chars - base_len
+    for para in middle:
+        needed = len(para) + 2  # "\n\n" separator
+        if needed <= remaining:
+            kept.append(para)
+            remaining -= needed
+        else:
+            partial = _trim_paragraph_to_budget(para, remaining - 2)
+            if partial:
+                kept.append(partial)
+            break
+    kept.append(closer)
+    return "\n\n".join(kept) + "\n"
+
+
+def compile_script(brief: Brief, *, max_chars: int = MAX_SCRIPT_CHARS) -> str:
     """Compile a daily Brief into a calm 3-5 minute British-English newsreader script."""
     spoken_day, is_weekend = _spoken_date(brief.date)
     paragraphs: list[str] = []
@@ -391,7 +455,7 @@ def compile_script(brief: Brief) -> str:
         paragraphs.append(f"Good morning. This is your Morning Brief for {spoken_day}.")
         paragraphs.append("There is nothing new to report since the last brief.")
         paragraphs.append("We will be back with the next edition tomorrow morning. Have a good day.")
-        return "\n\n".join(paragraphs) + "\n"
+        return _trim_script(paragraphs, max_chars)
 
     opener = f"Good morning. This is your Morning Brief for {spoken_day}."
     if not brief.writer and brief.stories:
@@ -488,7 +552,7 @@ def compile_script(brief: Brief) -> str:
         f"That is your Morning Brief for {spoken_day}. "
         "Full links to every story are waiting on your Morning Brief page. Have a good morning."
     )
-    return "\n\n".join(paragraphs) + "\n"
+    return _trim_script(paragraphs, max_chars)
 
 
 def estimate_duration_seconds(script: str, wpm: int = WORDS_PER_MINUTE) -> int:
@@ -498,15 +562,161 @@ def estimate_duration_seconds(script: str, wpm: int = WORDS_PER_MINUTE) -> int:
     return max(1, round(words / max(1, wpm) * 60))
 
 
-def _wav_duration_seconds(data: bytes) -> int | None:
+def _wav_duration_seconds(source: Path | bytes) -> int | None:
     try:
-        with wave.open(io.BytesIO(data), "rb") as wf:
+        target = str(source) if isinstance(source, Path) else io.BytesIO(source)
+        with wave.open(target, "rb") as wf:
             frames = wf.getnframes()
             rate = wf.getframerate()
             if frames > 0 and rate > 0:
                 return max(1, round(frames / rate))
     except (wave.Error, EOFError, OSError):
         return None
+    return None
+
+
+_MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BITRATES_V2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_BITRATES_V1_L2 = (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0)
+_MP3_BITRATES_V1_L1 = (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0)
+_MP3_BITRATES_V2_L1 = (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0)
+_MP3_SAMPLE_RATES = {
+    3: (44100, 48000, 32000),  # MPEG 1
+    2: (22050, 24000, 16000),  # MPEG 2
+    0: (11025, 12000, 8000),   # MPEG 2.5
+}
+
+
+def _mp3_duration_seconds(path: Path) -> int | None:
+    """Lightweight stdlib MP3 duration parser supporting Xing/Info VBR and CBR frames."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 4:
+            return None
+        with open(path, "rb") as fh:
+            head10 = fh.read(10)
+            audio_start = 0
+            if len(head10) == 10 and head10[:3] == b"ID3":
+                # Syncsafe 28-bit ID3v2 tag size
+                tag_size = (
+                    ((head10[6] & 0x7F) << 21)
+                    | ((head10[7] & 0x7F) << 14)
+                    | ((head10[8] & 0x7F) << 7)
+                    | (head10[9] & 0x7F)
+                )
+                audio_start = 10 + tag_size + (10 if (head10[5] & 0x10) else 0)
+            fh.seek(audio_start)
+            buf = fh.read(65536)
+            has_id3v1 = False
+            if file_size >= 128:
+                fh.seek(file_size - 128)
+                has_id3v1 = fh.read(3) == b"TAG"
+    except OSError:
+        return None
+
+    limit = len(buf) - 4
+    pos = 0
+    while pos <= limit:
+        if buf[pos] != 0xFF or (buf[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        b1, b2, b3 = buf[pos + 1], buf[pos + 2], buf[pos + 3]
+        ver = (b1 >> 3) & 0x03
+        layer = (b1 >> 1) & 0x03
+        br_idx = (b2 >> 4) & 0x0F
+        sr_idx = (b2 >> 2) & 0x03
+        if ver == 1 or layer == 0 or br_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        sample_rate = _MP3_SAMPLE_RATES[ver][sr_idx]
+        if ver == 3:
+            bitrate_kbps = (
+                _MP3_BITRATES_V1_L3[br_idx]
+                if layer == 1
+                else (_MP3_BITRATES_V1_L2[br_idx] if layer == 2 else _MP3_BITRATES_V1_L1[br_idx])
+            )
+        else:
+            bitrate_kbps = _MP3_BITRATES_V2_L1[br_idx] if layer == 3 else _MP3_BITRATES_V2_L3[br_idx]
+        if bitrate_kbps <= 0:
+            pos += 1
+            continue
+
+        # Check for Xing/Info VBR header in Layer III first frame.
+        if layer == 1:
+            is_mono = ((b3 >> 6) & 0x03) == 3
+            if ver == 3:
+                xing_off = pos + (21 if is_mono else 36)
+                samples_per_frame = 1152
+            else:
+                xing_off = pos + (13 if is_mono else 21)
+                samples_per_frame = 576
+            if xing_off + 12 <= len(buf) and buf[xing_off : xing_off + 4] in (b"Xing", b"Info"):
+                flags = struct.unpack(">I", buf[xing_off + 4 : xing_off + 8])[0]
+                if flags & 0x01:
+                    frames = struct.unpack(">I", buf[xing_off + 8 : xing_off + 12])[0]
+                    if frames > 0:
+                        return max(1, round(frames * samples_per_frame / sample_rate))
+
+        audio_bytes = file_size - (audio_start + pos) - (128 if has_id3v1 else 0)
+        if audio_bytes <= 0:
+            return None
+        return max(1, round((audio_bytes * 8) / (bitrate_kbps * 1000)))
+    return None
+
+
+def _ogg_duration_seconds(path: Path) -> int | None:
+    """Lightweight stdlib Ogg (Opus / Vorbis) duration parser using identification header + final granule."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 32:
+            return None
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+            if not head.startswith(b"OggS"):
+                return None
+            sample_rate = 0
+            pre_skip = 0
+            opus_idx = head.find(b"OpusHead")
+            if opus_idx != -1 and opus_idx + 16 <= len(head):
+                sample_rate = 48000
+                pre_skip = struct.unpack("<H", head[opus_idx + 10 : opus_idx + 12])[0]
+            else:
+                vorbis_idx = head.find(b"\x01vorbis")
+                if vorbis_idx != -1 and vorbis_idx + 16 <= len(head):
+                    sample_rate = struct.unpack("<I", head[vorbis_idx + 12 : vorbis_idx + 16])[0]
+            if sample_rate <= 0:
+                return None
+
+            tail_start = max(0, file_size - 65536)
+            fh.seek(tail_start)
+            tail = fh.read(file_size - tail_start)
+    except OSError:
+        return None
+
+    granule = -1
+    search_end = len(tail)
+    while True:
+        idx = tail.rfind(b"OggS", 0, search_end)
+        if idx == -1:
+            break
+        if idx + 14 <= len(tail) and tail[idx + 4] == 0:
+            cand = struct.unpack("<q", tail[idx + 6 : idx + 14])[0]
+            if cand > 0:
+                granule = cand
+                break
+        search_end = idx
+    if granule <= pre_skip:
+        return None
+    return max(1, round((granule - pre_skip) / sample_rate))
+
+
+def _audio_duration_seconds(path: Path, fmt: str) -> int | None:
+    if fmt == "wav":
+        return _wav_duration_seconds(path)
+    if fmt == "mp3":
+        return _mp3_duration_seconds(path)
+    if fmt == "ogg":
+        return _ogg_duration_seconds(path)
     return None
 
 
@@ -522,23 +732,74 @@ def validate_tts_url(url: str) -> str:
     return cleaned
 
 
-def synthesize(
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects on TTS calls so Authorization headers can never leak to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise AudioError(f"TTS server attempted a redirect (HTTP {code}), which is blocked")
+
+
+_TTS_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _validate_response_content_type(content_type: str | None) -> None:
+    base = (content_type or "").split(";", 1)[0].strip().lower()
+    if not base:
+        return
+    if base.startswith("text/") or base in {"application/json", "application/xml", "application/xhtml+xml"} or base.endswith(("+json", "+xml")):
+        raise AudioError(f"TTS server returned non-audio Content-Type {base!r}")
+
+
+def _validate_audio_magic(head: bytes, fmt: str) -> None:
+    if fmt == "wav":
+        ok = len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    elif fmt == "ogg":
+        ok = len(head) >= 4 and head[:4] == b"OggS"
+    elif fmt == "mp3":
+        ok = (len(head) >= 3 and head[:3] == b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    else:
+        ok = False
+    if not ok:
+        raise AudioError(f"TTS server did not return valid {fmt} audio")
+
+
+def _log_tts_http_error(exc: urllib.error.HTTPError, api_key: str) -> None:
+    snippet = ""
+    try:
+        raw = exc.read(512)
+        if raw:
+            snippet = " ".join(raw.decode("utf-8", errors="replace").split())
+            if api_key:
+                snippet = snippet.replace(api_key, "[REDACTED]")
+            snippet = snippet[:200]
+    except Exception:
+        snippet = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    if snippet:
+        log.warning("TTS request failed with HTTP %d: %s", exc.code, snippet)
+    else:
+        log.warning("TTS request failed with HTTP %d", exc.code)
+
+
+def _build_tts_request(
     script: str,
     tts_url: str,
-    voice: str = "alloy",
-    audio_format: str = "mp3",
-    timeout: float = DEFAULT_TTS_TIMEOUT,
+    voice: str,
+    audio_format: str,
     *,
     api_key: str = "",
     model: str = "tts-1",
-) -> bytes:
-    """POST spoken script to an OpenAI-compatible / Piper / Kokoro HTTP TTS endpoint."""
+) -> tuple[urllib.request.Request, str]:
     url = validate_tts_url(tts_url)
     fmt = audio_format.lower().strip()
     if fmt not in SUPPORTED_FORMATS:
         raise AudioError(f"Unsupported audio format: {audio_format!r}")
     payload = json.dumps({
-        "model": model,
+        "model": model or "tts-1",
         "input": script,
         "voice": voice or "alloy",
         "response_format": fmt,
@@ -550,48 +811,159 @@ def synthesize(
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    return urllib.request.Request(url, data=payload, headers=headers, method="POST"), fmt
+
+
+def synthesize(
+    script: str,
+    tts_url: str,
+    voice: str = "alloy",
+    audio_format: str = "mp3",
+    timeout: float = DEFAULT_TTS_TIMEOUT,
+    *,
+    api_key: str = "",
+    model: str = "tts-1",
+) -> bytes:
+    """POST spoken script to an OpenAI-compatible / Piper / Kokoro HTTP TTS endpoint."""
+    req, fmt = _build_tts_request(script, tts_url, voice, audio_format, api_key=api_key, model=model)
+    chunks: list[bytes] = []
+    total = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - operator's validated http(s) TTS endpoint
+        with _TTS_OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - operator's validated http(s) TTS endpoint
             if not 200 <= resp.status < 300:
                 raise AudioError(f"TTS server returned HTTP {resp.status}")
-            data = resp.read(MAX_AUDIO_BYTES + 1)
+            _validate_response_content_type(resp.headers.get("Content-Type"))
+            while True:
+                chunk = resp.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_AUDIO_BYTES:
+                    raise AudioError(f"TTS response exceeded {MAX_AUDIO_BYTES} byte limit")
+                chunks.append(chunk)
     except urllib.error.HTTPError as exc:
         code = exc.code
-        try:
-            exc.close()
-        except Exception:
-            pass
+        _log_tts_http_error(exc, api_key)
         raise AudioError(f"TTS request failed with HTTP {code}") from exc
+    except AudioError:
+        raise
     except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
         raise AudioError(f"TTS request failed: {exc}") from exc
+    data = b"".join(chunks)
     if not data:
         raise AudioError("TTS server returned an empty audio response")
-    if len(data) > MAX_AUDIO_BYTES:
-        raise AudioError(f"TTS response exceeded {MAX_AUDIO_BYTES} byte limit")
+    _validate_audio_magic(data[:16], fmt)
     return data
 
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def _synthesize_to_file(
+    dest: Path,
+    script: str,
+    tts_url: str,
+    voice: str,
+    audio_format: str,
+    timeout: float,
+    *,
+    api_key: str = "",
+    model: str = "tts-1",
+) -> tuple[int, str, int]:
+    """Stream TTS audio directly to a temp file in 64 KiB chunks, fsync, and atomically move into `dest`."""
+    req, fmt = _build_tts_request(script, tts_url, voice, audio_format, api_key=api_key, model=model)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    hasher = hashlib.sha256()
+    total = 0
+    head = bytearray()
+    magic_checked = False
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
+            try:
+                with _TTS_OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - operator's validated http(s) TTS endpoint
+                    if not 200 <= resp.status < 300:
+                        raise AudioError(f"TTS server returned HTTP {resp.status}")
+                    _validate_response_content_type(resp.headers.get("Content-Type"))
+                    while True:
+                        chunk = resp.read(_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_AUDIO_BYTES:
+                            raise AudioError(f"TTS response exceeded {MAX_AUDIO_BYTES} byte limit")
+                        if len(head) < 16:
+                            head.extend(chunk[: 16 - len(head)])
+                            if len(head) >= 12 and not magic_checked:
+                                _validate_audio_magic(bytes(head), fmt)
+                                magic_checked = True
+                        hasher.update(chunk)
+                        fh.write(chunk)
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                _log_tts_http_error(exc, api_key)
+                raise AudioError(f"TTS request failed with HTTP {code}") from exc
+            except AudioError:
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+                raise AudioError(f"TTS request failed: {exc}") from exc
+            if total == 0:
+                raise AudioError("TTS server returned an empty audio response")
+            if not magic_checked:
+                _validate_audio_magic(bytes(head), fmt)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+        mtime_ns = dest.stat().st_mtime_ns
+        return total, hasher.hexdigest(), mtime_ns
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def _prune_stale_temps(root: Path, max_age_seconds: float = _STALE_TMP_SECONDS) -> int:
+    """Remove orphaned `.*.tmp` files older than `max_age_seconds` in `audio/`."""
+    removed = 0
+    cutoff = time.time() - max_age_seconds
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.startswith(".") and name.endswith(".tmp")):
+                    continue
+                try:
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        Path(entry.path).unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return removed
+
+
+def _call_synth_fn(
+    fn: Callable[..., bytes],
+    script: str,
+    endpoint: str,
+    voice: str,
+    fmt: str,
+    timeout: float,
+    *,
+    api_key: str,
+    model: str,
+) -> bytes:
+    """Call `fn` with api_key/model kwargs when supported, keeping compatibility with 5-arg test fakes."""
+    if fn is synthesize:
+        return synthesize(script, endpoint, voice, fmt, timeout, api_key=api_key, model=model)
+    kwargs: dict[str, object] = {}
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "api_key" in sig.parameters:
+            kwargs["api_key"] = api_key
+        if has_var_kw or "model" in sig.parameters:
+            kwargs["model"] = model
+    except (TypeError, ValueError):
+        pass
+    return fn(script, endpoint, voice, fmt, timeout, **kwargs)
 
 
 def generate_audio(
@@ -605,7 +977,9 @@ def generate_audio(
     audio_format: str | None = None,
     timeout: float = DEFAULT_TTS_TIMEOUT,
     now: datetime | None = None,
-    synthesize_fn: Callable[[str, str, str, str, float], bytes] | None = None,
+    synthesize_fn: Callable[..., bytes] | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
 ) -> AudioResult:
     """Compile and optionally synthesize and atomically store a daily audio briefing."""
     script = compile_script(brief)
@@ -619,56 +993,88 @@ def generate_audio(
     if fmt not in SUPPORTED_FORMATS:
         raise AudioError(f"Unsupported audio format: {fmt!r}")
     chosen_voice = (voice if voice is not None else cfg.tts_voice) or "alloy"
+    chosen_api_key = api_key if api_key is not None else str(getattr(cfg, "tts_api_key", "") or "")
+    chosen_model = (model if model is not None else str(getattr(cfg, "tts_model", "tts-1") or "")) or "tts-1"
 
     root = audio_dir(cfg.data_dir)
-    if not force:
-        existing = find_audio(cfg.data_dir, brief.date)
-        if existing is not None:
-            meta_path = root / f"{brief.date}.json"
-            meta = load_meta(cfg.data_dir, brief.date) or {
-                "date": brief.date,
-                "format": existing.suffix.lstrip("."),
-                "filename": existing.name,
-                "bytes": existing.stat().st_size,
-                "duration_seconds": estimate_duration_seconds(script),
-                "generated_at": "",
-                "voice": chosen_voice,
-            }
-            return AudioResult(
-                date=brief.date,
-                script=script,
-                audio_path=existing,
-                meta_path=meta_path if meta_path.is_file() else None,
-                meta=meta,
-                skipped=True,
-            )
-
-    endpoint = validate_tts_url(tts_url if tts_url is not None else cfg.tts_url)
-    synth = synthesize_fn or synthesize
-    audio_bytes = synth(script, endpoint, chosen_voice, fmt, timeout)
-    if not audio_bytes:
-        raise AudioError("TTS server returned an empty audio response")
-
-    duration = (_wav_duration_seconds(audio_bytes) if fmt == "wav" else None) or estimate_duration_seconds(script)
-    stamp = (now or datetime.now(cfg.tz)).astimezone(cfg.tz).isoformat(timespec="seconds")
-
     root.mkdir(parents=True, exist_ok=True)
-    audio_path = root / f"{brief.date}.{fmt}"
-    meta_path = root / f"{brief.date}.json"
-    meta: dict[str, object] = {
-        "date": brief.date,
-        "format": fmt,
-        "filename": audio_path.name,
-        "bytes": len(audio_bytes),
-        "duration_seconds": duration,
-        "generated_at": stamp,
-        "voice": chosen_voice,
-        "words": len(script.split()),
-    }
-
     with file_lock(root / ".audio.lock"):
-        _write_bytes_atomic(audio_path, audio_bytes)
-        _write_text_atomic(meta_path, json.dumps(meta, ensure_ascii=False, indent=1))
+        _prune_stale_temps(root)
+        if not force:
+            existing = find_audio(cfg.data_dir, brief.date)
+            if existing is not None:
+                meta_path = root / f"{brief.date}.json"
+                meta = load_meta(cfg.data_dir, brief.date) or {
+                    "date": brief.date,
+                    "format": existing.suffix.lstrip("."),
+                    "filename": existing.name,
+                    "bytes": existing.stat().st_size,
+                    "duration_seconds": estimate_duration_seconds(script),
+                    "generated_at": "",
+                    "voice": chosen_voice,
+                }
+                return AudioResult(
+                    date=brief.date,
+                    script=script,
+                    audio_path=existing,
+                    meta_path=meta_path if meta_path.is_file() else None,
+                    meta=meta,
+                    skipped=True,
+                )
+
+        endpoint = validate_tts_url(tts_url if tts_url is not None else cfg.tts_url)
+        audio_path = root / f"{brief.date}.{fmt}"
+        meta_path = root / f"{brief.date}.json"
+
+        if synthesize_fn is None:
+            total_bytes, sha256_hex, mtime_ns = _synthesize_to_file(
+                audio_path,
+                script,
+                endpoint,
+                chosen_voice,
+                fmt,
+                timeout,
+                api_key=chosen_api_key,
+                model=chosen_model,
+            )
+        else:
+            audio_bytes = _call_synth_fn(
+                synthesize_fn,
+                script,
+                endpoint,
+                chosen_voice,
+                fmt,
+                timeout,
+                api_key=chosen_api_key,
+                model=chosen_model,
+            )
+            if not audio_bytes:
+                raise AudioError("TTS server returned an empty audio response")
+            if len(audio_bytes) > MAX_AUDIO_BYTES:
+                raise AudioError(f"TTS response exceeded {MAX_AUDIO_BYTES} byte limit")
+            total_bytes = len(audio_bytes)
+            sha256_hex = hashlib.sha256(audio_bytes).hexdigest()
+            atomic_write_bytes(audio_path, audio_bytes)
+            mtime_ns = audio_path.stat().st_mtime_ns
+
+        etag = f'"{sha256_hex[:24]}"'
+        duration = _audio_duration_seconds(audio_path, fmt) or estimate_duration_seconds(script)
+        stamp = (now or datetime.now(cfg.tz)).astimezone(cfg.tz).isoformat(timespec="seconds")
+
+        meta: dict[str, object] = {
+            "date": brief.date,
+            "format": fmt,
+            "filename": audio_path.name,
+            "bytes": total_bytes,
+            "mtime_ns": mtime_ns,
+            "sha256": sha256_hex,
+            "etag": etag,
+            "duration_seconds": duration,
+            "generated_at": stamp,
+            "voice": chosen_voice,
+            "words": len(script.split()),
+        }
+        atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=1))
         for other_ext in SUPPORTED_FORMATS:
             if other_ext != fmt:
                 (root / f"{brief.date}.{other_ext}").unlink(missing_ok=True)
@@ -800,14 +1206,27 @@ def list_episodes(data_dir: Path, store: Store | None = None, limit: int = DEFAU
     return episodes
 
 
+def _safe_base_url(url: str) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() in {"http", "https"} and parts.netloc and parts.hostname:
+        return cleaned
+    return ""
+
+
 def podcast_feed(
     data_dir: Path,
     store: Store | None = None,
     base_url: str = "",
     limit: int = DEFAULT_PODCAST_LIMIT,
+    *,
+    cfg: Config | None = None,
 ) -> bytes:
     """Build a valid RSS 2.0 + iTunes private podcast feed for generated audio episodes."""
-    base = base_url.rstrip("/")
+    raw_base = base_url or (cfg.brief_url if cfg is not None else "")
+    base = _safe_base_url(raw_base)
     home_url = f"{base}/" if base else "/"
     self_url = f"{base}/podcast.xml" if base else "/podcast.xml"
     image_url = f"{base}/icon-192.png" if base else "/icon-192.png"
@@ -864,14 +1283,62 @@ def podcast_feed(
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
 
+def _meta_etag_match(meta: dict[str, object] | None, size_bytes: int, mtime_ns: int) -> str | None:
+    if not isinstance(meta, dict):
+        return None
+    etag = meta.get("etag")
+    if not (isinstance(etag, str) and len(etag) >= 4 and etag.startswith('"') and etag.endswith('"')):
+        return None
+    if meta.get("bytes") != size_bytes:
+        return None
+    if "mtime_ns" in meta and meta.get("mtime_ns") != mtime_ns:
+        return None
+    return etag
+
+
+def _load_sidecar_for_path(path: Path) -> dict[str, object] | None:
+    parsed = parse_audio_filename(path.name)
+    if parsed is None:
+        return None
+    day, _ = parsed
+    meta_path = path.with_name(f"{day}.json")
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def cached_etag(path: Path, meta: dict[str, object] | None = None) -> str:
+    """Return strong ETag from sidecar metadata when `(bytes, mtime_ns)` matches, else hash `path`."""
+    st = path.stat()
+    sidecar = meta if meta is not None else _load_sidecar_for_path(path)
+    hit = _meta_etag_match(sidecar, st.st_size, st.st_mtime_ns)
+    if hit is not None:
+        return hit
+    with open(path, "rb") as fh:
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()[:24]
+    return f'"{digest}"'
+
+
 def file_etag(path: Path) -> str:
     """Strong ETag for a media file (RFC 9110 compatible with If-Range and If-None-Match)."""
-    with open(path, "rb") as fh:
-        return stream_etag(fh)
+    return cached_etag(path)
 
 
 def stream_etag(fh: object) -> str:
-    """Strong ETag from an open binary file handle, rewinding it to offset 0 afterwards."""
+    """Strong ETag from an open binary file handle, using sidecar cache when valid and rewinding to 0."""
+    name = getattr(fh, "name", None)
+    fileno = getattr(fh, "fileno", None)
+    if isinstance(name, (str, os.PathLike)) and callable(fileno):
+        try:
+            st = os.fstat(fileno())
+            hit = _meta_etag_match(_load_sidecar_for_path(Path(name)), st.st_size, st.st_mtime_ns)
+            if hit is not None:
+                fh.seek(0)  # type: ignore[attr-defined]
+                return hit
+        except (OSError, ValueError):
+            pass
     fh.seek(0)  # type: ignore[attr-defined]
     digest = hashlib.file_digest(fh, "sha256").hexdigest()[:24]  # type: ignore[arg-type]
     fh.seek(0)  # type: ignore[attr-defined]
