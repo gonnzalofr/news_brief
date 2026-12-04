@@ -59,6 +59,48 @@ class FromModelTest(unittest.TestCase):
         )
         self.assertEqual((s.weight, s.topics, s.also), (2, [], []))
 
+    def test_empty_summary_does_not_burn_item_id(self):
+        stories, lines, _ = from_model(
+            {
+                "stories": [{**story(0), "summary": "   "}, story(1)],
+                "lines": [{"id": ID[0], "text": "Talks stalled in Geneva."}],
+                "reads": [],
+            },
+            CANDIDATES,
+        )
+        self.assertEqual([s.id for s in stories], [ID[1]])
+        self.assertEqual([x.id for x in lines], [ID[0]])
+
+    def test_paywalled_swap_uses_readable_title_as_fallback_headline(self):
+        (s,), _, _ = from_model(
+            {"stories": [{**mixed(0, also=[MID[1]]), "headline": ""}], "lines": [], "reads": []},
+            MIXED,
+        )
+        self.assertEqual(s.id, MID[1])
+        self.assertEqual(s.headline, MIXED[1].title)
+
+    def test_reads_require_non_empty_note(self):
+        stories, _, reads = from_model(
+            {
+                "stories": [story(0)],
+                "lines": [],
+                "reads": [{"id": ID[3], "note": "   "}, {"id": ID[4], "note": "Sharp analysis."}],
+            },
+            CANDIDATES,
+        )
+        self.assertEqual(len(stories), 1)
+        self.assertEqual([r.id for r in reads], [ID[4]])
+
+    def test_non_list_sections_raise_value_error(self):
+        for bad in (
+            {"stories": "oops", "lines": [], "reads": []},
+            {"stories": [story(0)], "lines": "oops", "reads": []},
+            {"stories": [story(0)], "lines": [], "reads": {"id": ID[4]}},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    from_model(bad, CANDIDATES)
+
 
 class OtherTest(unittest.TestCase):
     def test_related_by_shared_topic_ignoring_case(self):
@@ -108,6 +150,73 @@ class OtherTest(unittest.TestCase):
         ):
             found = problems({**base, "stories": [story(0, topics=bad_topics)]}, CANDIDATES)
             self.assertTrue(any(expect in p for p in found), f"{bad_topics!r} -> {found!r}")
+
+    def test_problems_enforces_topic_word_count_and_line_word_limit(self):
+        too_many_topic_words = {
+            "stories": [story(0, topics=("US foreign policy",))],
+            "lines": [],
+            "reads": [],
+        }
+        found = problems(too_many_topic_words, CANDIDATES)
+        self.assertTrue(any("topics" in p and "two words" in p for p in found), found)
+
+        twenty_words = " ".join(["word"] * 20)
+        twenty_one_words = " ".join(["word"] * 21)
+        ok_line = {"stories": [story(0)], "lines": [{"id": ID[3], "source": "FT", "text": twenty_words}], "reads": []}
+        self.assertEqual(problems(ok_line, CANDIDATES), [])
+
+        long_line = {"stories": [story(0)], "lines": [{"id": ID[3], "source": "FT", "text": twenty_one_words}], "reads": []}
+        found_line = problems(long_line, CANDIDATES)
+        self.assertTrue(any("lines[0].text" in p and "20" in p for p in found_line), found_line)
+
+    def test_from_dict_handles_explicit_json_null_fields(self):
+        raw = {
+            "date": "2026-11-22",
+            "issued": "2026-11-22T07:00:00+01:00",
+            "window_start": "a",
+            "window_end": "b",
+            "candidates": 1,
+            "writer": None,
+            "failures": None,
+            "stories": [{
+                "id": "x", "url": "https://ft.example/x", "headline": "H", "summary": "S", "weight": 3,
+                "topics": None, "place": None, "published": "2026-11-21T10:00:00+00:00", "also": None,
+                "source": None, "access": None, "via": None,
+            }],
+            "lines": None,
+            "reads": None,
+        }
+        b = Brief.from_dict(raw)
+        self.assertEqual((b.writer, b.failures, b.lines, b.reads), ("", [], [], []))
+        self.assertEqual((b.stories[0].topics, b.stories[0].also, b.stories[0].place, b.stories[0].source), ([], [], "", "FT"))
+
+    def test_related_normalizes_topics_sorts_by_shared_count_and_caps(self):
+        many = [art(i, f"Story {i}", 10) for i in range(1, 9)]
+        def mk(i, topics):
+            return {"id": many[i].id, "source": "FT", "also": [], "headline": f"H{i}", "summary": f"S{i}.",
+                    "weight": 3, "topics": list(topics), "place": ""}
+        stories, _, _ = from_model(
+            {
+                "stories": [
+                    mk(0, ("US  politics", "Energy")),
+                    mk(1, ("energy",)),
+                    mk(2, ("us politics", "Energy")),
+                    mk(3, ("Energy",)),
+                    mk(4, ("Energy",)),
+                    mk(5, ("Energy",)),
+                    mk(6, ("Energy",)),
+                    mk(7, ("Energy",)),
+                ],
+                "lines": [],
+                "reads": [],
+            },
+            many,
+        )
+        links = related(stories)
+        # Story 2 shares 2 topics with story 0 (with normalized whitespace/case), so it ranks first.
+        self.assertEqual(links[0][0], 2)
+        self.assertEqual(len(links[0]), 5)
+        self.assertEqual(links[0], [2, 1, 3, 4, 5])
 
 
 # The same event from three outlets: the FT's report is paywalled, the BBC's free, an FT Edit piece unlocked.
