@@ -125,6 +125,10 @@ def load_pending(store: Store) -> tuple[dict, list[Article]]:
         if not isinstance(raw_brief, dict) or not isinstance(raw_items, list):
             raise TypeError("pending.json has invalid brief or items field")
         meta = dict(raw_brief)
+        for required in ("date", "window_start", "window_end"):
+            val = meta.get(required)
+            if not isinstance(val, str) or not val.strip():
+                raise KeyError(f"missing or invalid {required!r} in pending.json brief metadata")
         if "fetch_id" not in meta and "fetch_id" in pending:
             meta["fetch_id"] = pending["fetch_id"]
         items = [Article.from_dict(d) for d in raw_items]

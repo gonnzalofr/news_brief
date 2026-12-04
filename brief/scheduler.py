@@ -107,13 +107,15 @@ def loop(
     max_retries: int = MAX_RETRIES,
     now_fn: Callable[[ZoneInfo], datetime] = datetime.now,
 ) -> None:
-    try:
-        if not stop.is_set() and due_now(now_fn(tz), at, tz, has_today()):
-            log.info("today's brief is late; writing it now")
-            _run_with_retries(at, tz, job, has_today, stop, retry_delay, max_retries, now_fn)
-    except Exception:
-        log.exception("scheduler catch-up check failed; retrying in %.0fs", LOOP_ERROR_BACKOFF)
-        stop.wait(LOOP_ERROR_BACKOFF)
+    while not stop.is_set():
+        try:
+            if due_now(now_fn(tz), at, tz, has_today()):
+                log.info("today's brief is late; writing it now")
+                _run_with_retries(at, tz, job, has_today, stop, retry_delay, max_retries, now_fn)
+            break
+        except Exception:
+            log.exception("scheduler catch-up check failed; retrying in %.0fs", LOOP_ERROR_BACKOFF)
+            stop.wait(LOOP_ERROR_BACKOFF)
     while not stop.is_set():
         try:
             target = next_run(now_fn(tz), at, tz)

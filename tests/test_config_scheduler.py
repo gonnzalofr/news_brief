@@ -256,6 +256,36 @@ class SchedulerDSTAndResilienceTest(unittest.TestCase):
             scheduler.loop(dtime(7, 0), TZ, job_fn, flaky_has_today, stop, now_fn=clock.now)
         self.assertEqual(len(ran), 1)
 
+    def test_loop_retries_catch_up_after_transient_error_instead_of_skipping_today(self):
+        # Start at 08:00+01:00 (07:00 UTC) — after BRIEF_TIME (07:00), within 4h CATCH_UP.
+        start_utc = datetime(2026, 11, 22, 7, 0, tzinfo=timezone.utc)
+        clock = _UTCClock(start_utc)
+        has_today_calls = 0
+        ran = []
+
+        def on_wait():
+            if len(clock.waits) > 50:
+                stop.set()
+
+        stop = _ClockEvent(clock, on_wait=on_wait)
+
+        def flaky_has_today():
+            nonlocal has_today_calls
+            has_today_calls += 1
+            if has_today_calls == 1:
+                raise OSError("transient disk error")
+            return bool(ran)
+
+        def job_fn():
+            ran.append(clock.utc)
+            stop.set()
+
+        with self.assertLogs("brief.scheduler", level="ERROR"):
+            scheduler.loop(dtime(7, 0), TZ, job_fn, flaky_has_today, stop, now_fn=clock.now)
+        self.assertEqual(len(ran), 1)
+        # Must run today's catch-up right after LOOP_ERROR_BACKOFF (08:01+01:00), NOT tomorrow!
+        self.assertEqual(ran[0], start_utc + timedelta(seconds=scheduler.LOOP_ERROR_BACKOFF))
+
 
 if __name__ == "__main__":
     unittest.main()

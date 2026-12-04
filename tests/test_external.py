@@ -288,6 +288,9 @@ class ExternalTest(unittest.TestCase):
             {"version": external.PENDING_VERSION, "brief": "not-a-dict", "items": []},
             {"version": external.PENDING_VERSION, "brief": {}, "items": "not-a-list"},
             {"version": external.PENDING_VERSION, "brief": {}, "items": [{"id": "missing-keys"}]},
+            {"version": external.PENDING_VERSION, "brief": {"date": "2026-11-22"}, "items": []},
+            {"version": external.PENDING_VERSION, "brief": {"date": 123, "window_start": "a", "window_end": "b"}, "items": []},
+            {"version": external.PENDING_VERSION, "brief": {"date": "2026-11-22", "window_start": "", "window_end": "b"}, "items": []},
         ):
             with self.subTest(bad=bad):
                 self.store.save_pending(bad)

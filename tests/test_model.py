@@ -180,15 +180,26 @@ class OtherTest(unittest.TestCase):
             "failures": None,
             "stories": [{
                 "id": "x", "url": "https://ft.example/x", "headline": "H", "summary": "S", "weight": 3,
-                "topics": None, "place": None, "published": "2026-11-21T10:00:00+00:00", "also": None,
+                "topics": None, "place": None, "published": "2026-11-21T10:00:00+00:00",
+                "also": [{"url": "https://ft.example/y", "source": None, "access": None, "via": None}],
                 "source": None, "access": None, "via": None,
             }],
-            "lines": None,
-            "reads": None,
+            "lines": [{"id": "l", "url": "https://ft.example/l", "text": "T", "published": "2026-11-21T10:00:00+00:00",
+                       "source": None, "access": None, "via": None}],
+            "reads": [{"id": "r", "url": "https://ft.example/r", "headline": "RH", "note": "N",
+                       "published": "2026-11-21T10:00:00+00:00", "source": None, "access": None, "via": None}],
         }
         b = Brief.from_dict(raw)
-        self.assertEqual((b.writer, b.failures, b.lines, b.reads), ("", [], [], []))
-        self.assertEqual((b.stories[0].topics, b.stories[0].also, b.stories[0].place, b.stories[0].source), ([], [], "", "FT"))
+        self.assertEqual((b.writer, b.failures), ("", []))
+        self.assertEqual((b.stories[0].topics, b.stories[0].place, b.stories[0].source, b.stories[0].access, b.stories[0].via), ([], "", "FT", "", ""))
+        self.assertEqual((b.stories[0].also[0].source, b.stories[0].also[0].access, b.stories[0].also[0].via), ("FT", "", ""))
+        self.assertEqual((b.lines[0].source, b.lines[0].access, b.lines[0].via), ("FT", "", ""))
+        self.assertEqual((b.reads[0].source, b.reads[0].access, b.reads[0].via), ("FT", "", ""))
+
+        # Also verify explicit null lists at top level and story.also.
+        raw_null_lists = {**raw, "stories": [{**raw["stories"][0], "also": None}], "lines": None, "reads": None}
+        b2 = Brief.from_dict(raw_null_lists)
+        self.assertEqual((b2.stories[0].also, b2.lines, b2.reads), ([], [], []))
 
     def test_related_normalizes_topics_sorts_by_shared_count_and_caps(self):
         many = [art(i, f"Story {i}", 10) for i in range(1, 9)]

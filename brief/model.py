@@ -18,6 +18,17 @@ def _known(cls: type, d: dict) -> dict:
     return {k: v for k, v in d.items() if k in names}
 
 
+def _origin_defaults(known: dict) -> dict:
+    """Coerces explicit JSON null values on origin fields to safe string defaults."""
+    if "source" in known and known["source"] is None:
+        known["source"] = OLD_SOURCE
+    if "access" in known and known["access"] is None:
+        known["access"] = ""
+    if "via" in known and known["via"] is None:
+        known["via"] = ""
+    return known
+
+
 def label(source: str, access: str, via: str = "") -> str:
     """What the page shows beside an item: "BBC", "FT Edit", "FT · paywalled"."""
     if access == UNLOCKED:
@@ -42,7 +53,7 @@ class Also:
 
     @classmethod
     def from_dict(cls, d: dict | str) -> "Also":
-        return cls(url=d) if isinstance(d, str) else cls(**_known(cls, d))
+        return cls(url=d) if isinstance(d, str) else cls(**_origin_defaults(_known(cls, d)))
 
 
 @dataclass
@@ -81,7 +92,7 @@ class Line:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Line":
-        return cls(**_known(cls, d))
+        return cls(**_origin_defaults(_known(cls, d)))
 
 
 @dataclass
@@ -101,22 +112,16 @@ class Read:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Read":
-        return cls(**_known(cls, d))
+        return cls(**_origin_defaults(_known(cls, d)))
 
 
 def _story(d: dict) -> Story:
-    known = _known(Story, d)
+    known = _origin_defaults(_known(Story, d))
     also = [Also.from_dict(a) for a in (known.pop("also", None) or [])]
     if known.get("topics") is None:
         known["topics"] = []
     if known.get("place") is None:
         known["place"] = ""
-    if known.get("via") is None:
-        known["via"] = ""
-    if known.get("access") is None:
-        known["access"] = ""
-    if "source" in known and known["source"] is None:
-        known["source"] = OLD_SOURCE
     return Story(**known, also=also)
 
 
