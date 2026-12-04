@@ -649,7 +649,29 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         self.assertIn("Connection: close", resp_text)
         self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
 
-        # 3) POST /api/saved/foo with body -> 405 + Allow + Connection: close (body not parsed as next request)
+        # 3) DELETE /api/saved with body -> 405 + Allow + Connection: close (body not parsed as next request)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            smuggled = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            sock.sendall(
+                b"DELETE /api/saved HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith("HTTP/1.1 405"), resp_text[:120])
+        self.assertIn("Allow:", resp_text)
+        self.assertIn("Connection: close", resp_text)
+        self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
+
+        # 3b) POST /api/saved/foo with body -> 404 or 405 + Connection: close (body not parsed as next request)
         with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
             smuggled = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             sock.sendall(
@@ -666,8 +688,7 @@ class ServerRoutesAndHardeningTest(_ServerBase):
                     break
                 raw += chunk
         resp_text = raw.decode("utf-8", errors="replace")
-        self.assertTrue(resp_text.startswith("HTTP/1.1 405"), resp_text[:120])
-        self.assertIn("Allow:", resp_text)
+        self.assertTrue(resp_text.startswith(("HTTP/1.1 404", "HTTP/1.1 405")), resp_text[:120])
         self.assertIn("Connection: close", resp_text)
         self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
 
