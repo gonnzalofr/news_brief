@@ -146,12 +146,15 @@ def canonical_id(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
 
-def _normalise_id(raw: object, canon_url: str) -> str:
+def normalise_id(raw: object, canon_url: str) -> str:
     if isinstance(raw, str):
         candidate = raw.strip()
         if candidate and _SAFE_ID_RE.match(candidate) and ".." not in candidate:
             return candidate
     return canonical_id(canon_url)
+
+
+_normalise_id = normalise_id
 
 
 def _normalise_topics(raw: object) -> list[str]:
@@ -579,7 +582,6 @@ def export_obsidian(
 
 
 _SAVED_CSS = """
-<style>
 .saved-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 10px;
   margin-bottom: calc(var(--section) * 0.65); }
@@ -616,7 +618,6 @@ _SAVED_CSS = """
   .saved-bar, .saved-actions, .saved-status, .saved-pager { display: none !important; }
   .saved-archived .item h3, .saved-archived .item p { opacity: 1 !important; }
 }
-</style>
 """
 
 SAVED_PAGE_JS = """
@@ -872,20 +873,16 @@ def saved_page(
         )
 
     body = (
-        f"{_SAVED_CSS}"
         '<main class="sheet" id="content" data-saved-page>'
         f'<header class="plate"><div class="k">Reading list</div><h1 class="n">Saved</h1><div class="by">{e(by_line)}</div></header>'
         f"{toolbar}"
         '<p class="saved-status" data-saved-status role="status" aria-live="polite"></p>'
         f'{"".join(sections)}'
         f"{pager_html}"
-        '<footer class="foot"><nav aria-label="Brief navigation">'
-        '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/search">Search</a><a href="/topics">Topics</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav(current="/saved")}</footer></main>'
         f"{SAVED_PAGE_JS}"
     )
-    return render._page("Saved · Morning Brief", body, tweaks)
+    return render._page("Saved · Morning Brief", body, tweaks, extra_css=_SAVED_CSS)
 
 
 # --- HTTP API security & dispatch helpers ---
@@ -1039,9 +1036,7 @@ def dispatch_get(
                 '<main class="sheet" id="content">'
                 '<header class="plate"><div class="k">500</div><h1 class="n">Something went wrong</h1></header>'
                 '<p class="empty">Could not load your saved reading list just now.</p>'
-                '<footer class="foot"><nav aria-label="Brief navigation">'
-                '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-                "</nav></footer></main>",
+                f'<footer class="foot">{render.footer_nav()}</footer></main>',
                 tweaks,
             )
             return HTTPStatus.INTERNAL_SERVER_ERROR, err_html, "text/html; charset=utf-8", "no-store"

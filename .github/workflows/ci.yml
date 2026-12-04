@@ -1,8 +1,9 @@
-# On every push and pull request: syntax/lint and unit tests, then the image, built with
-# Buildx GHA layer caching (which runs the tests again inside it), started and smoke-tested
-# against /, /archive, /api/latest.json, /readyz, /healthz and --version. On main, the image
-# is published as ghcr.io/gonnzalofr/news-brief:main and :sha-<commit>. On a tag vX.Y.Z that
-# matches VERSION, also as :X.Y.Z, the version the homelab pins.
+# On every push and pull request: syntax/lint (pinned ruff) and unit tests, then the image,
+# built with Buildx GHA layer caching (which runs the tests again inside it), started with
+# production container hardening (--read-only, --cap-drop=ALL, no-new-privileges, memory and
+# pids caps) and smoke-tested across all HTTP routes and --version. On main, the image is
+# published as ghcr.io/gonnzalofr/news-brief:main and :sha-<commit>. On a tag vX.Y.Z that
+# matches VERSION, also as :X.Y.Z, the version pinned in compose.yaml.
 name: CI
 
 on:
@@ -22,13 +23,11 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt ruff==0.11.12
       - name: Syntax and lint
         run: |
           python -m compileall -q -f brief tests
-          if command -v ruff >/dev/null 2>&1; then
-            ruff check --select E,F,W --ignore E501 brief tests
-          fi
+          ruff check --select E,F,W --ignore E501 brief tests
       - name: Unit tests
         run: python -W default -m unittest discover -s tests -t . -v
 
@@ -64,8 +63,17 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: |
-          docker run --detach --name brief --env BRIEF_MODE=external --publish 127.0.0.1:4960:4960 news-brief:ci
-          trap 'docker rm -f brief >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name brief \
+            --read-only \
+            --tmpfs /tmp:noexec,nosuid,size=32m \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
+            --memory 256m \
+            --pids-limit 128 \
+            --env BRIEF_MODE=external \
+            --publish 127.0.0.1:4960:4960 \
+            news-brief:ci
+          trap 'docker rm -f -v brief >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 30); do
             if curl --silent --fail http://127.0.0.1:4960/healthz >/dev/null; then ready=1; break; fi
@@ -78,7 +86,18 @@ jobs:
           }
           check "/" 200
           check "/archive" 200
+          check "/search" 200
+          check "/topics" 200
+          check "/saved" 200
+          check "/weekly" 200
+          check "/feed.xml" 200
+          check "/feed.json" 200
+          check "/podcast.xml" 200
           check "/api/latest.json" 404
+          check "/api/status.json" 200
+          check "/api/saved" 200
+          check "/api/weekly/latest.json" 404
+          check "/healthz" 200
           check "/readyz" 503
           ver="$(docker exec brief python -m brief --version)"
           test "$ver" = "${{ steps.version.outputs.value }}" || { echo "--version returned '$ver', expected '${{ steps.version.outputs.value }}'"; exit 1; }

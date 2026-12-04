@@ -622,7 +622,7 @@ class DownloadAndSecurityTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(RSS)
 
-        httpd, base = _serve(Handler)
+        httpd, _ = _serve(Handler)
         port = httpd.server_address[1]
         try:
             url = f"http://rebind.invalid:{port}/feed.xml"

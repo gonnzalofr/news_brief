@@ -785,12 +785,12 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         self.assertIn("--num-col: 68px", before_media)
         self.assertIn(".topics a", server._EXTRA_CSS.split("(pointer: coarse)", 1)[1])
 
-        # Home and archive routes do not call weekly.with_footer_link redundantly
+        # weekly.with_footer_link shim is removed; home and archive use unified render.footer_nav()
         from brief import weekly as weekly_mod
 
-        with mock.patch.object(weekly_mod, "with_footer_link", side_effect=AssertionError("redundant with_footer_link")):
-            self.assertEqual(self.request("GET", "/")[0], 200)
-            self.assertEqual(self.request("GET", "/archive")[0], 200)
+        self.assertFalse(hasattr(weekly_mod, "with_footer_link"))
+        self.assertEqual(self.request("GET", "/")[0], 200)
+        self.assertEqual(self.request("GET", "/archive")[0], 200)
 
     def test_svg_csp_bounded_server_audio_etag_cache_and_markdown_api(self):
         self._seed()

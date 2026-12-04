@@ -1,7 +1,13 @@
 .git
+.github
 .venv
 .env
+.env.*
 data
+deploy
+docs
+tools
+*.md
 __pycache__
 *.pyc
 sample.html

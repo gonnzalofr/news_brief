@@ -7,7 +7,6 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
-import inspect
 import ipaddress
 import json
 import logging
@@ -20,9 +19,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
-from zoneinfo import ZoneInfo
 
-from . import audio, render, saved, syndication, weekly
+from . import audio, export, render, saved, syndication, weekly
 from .config import Config
 from .index import SearchHit, TopicEntry, TopicSummary, slugify
 from .model import Brief, digest
@@ -278,7 +276,7 @@ def _topics_page(topics: list[TopicSummary], tweaks: bool) -> str:
         content = '<p class="empty">No topics indexed yet.</p>'
     body = (
         '<main class="sheet" id="content">'
-        f'<header class="plate"><div class="k">Index</div><h1 class="n">Topics</h1>'
+        '<header class="plate"><div class="k">Index</div><h1 class="n">Topics</h1>'
         + (f'<div class="by">{e(by)}</div>' if by else "")
         + "</header>"
         f"{content}"
@@ -331,19 +329,6 @@ def _not_found_page(tweaks: bool) -> str:
         f'<footer class="foot">{render.footer_nav()}</footer></main>'
     )
     return render._page("Not found · Morning Brief", body, tweaks)
-
-
-def _format_brief_markdown(brief: Brief, tz: ZoneInfo, brief_url: str) -> str:
-    """Format a brief as canonical Markdown (using brief.export when present, else saved.format_obsidian_brief)."""
-    try:
-        from . import export as _export  # type: ignore[attr-defined]
-
-        fn = getattr(_export, "format_brief_markdown", None)
-        if callable(fn):
-            return fn(brief, tz, brief_url)
-    except ImportError:
-        pass
-    return saved.format_obsidian_brief(brief, tz, brief_url)
 
 
 def _has_nonzero_content_length(headers: object) -> bool:
@@ -423,7 +408,6 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
     saved_store = saved.SavedStore(store.root)
     audio_etag_lock = threading.Lock()
     audio_etag_cache: dict[tuple[str, int, int], str] = {}
-    podcast_accepts_base = "base_url" in inspect.signature(audio.podcast_feed).parameters
 
     def _get_audio_etag(file_path: Path, fh: object, st: os.stat_result) -> str:
         key = (str(file_path), st.st_mtime_ns, st.st_size)
@@ -771,7 +755,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 if brief is None:
                     self._send(HTTPStatus.NOT_FOUND, json.dumps({"error": "brief not found"}), "application/json", cache="no-store")
                 else:
-                    md = _format_brief_markdown(brief, cfg.tz, cfg.brief_url)
+                    md = export.format_brief_markdown(brief, cfg.tz, cfg.brief_url)
                     self._send(HTTPStatus.OK, md, "text/markdown; charset=utf-8")
                 return
 
@@ -806,10 +790,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
 
             if path == "/podcast.xml":
                 base_url = _request_base_url(self.headers, cfg.brief_url)
-                if podcast_accepts_base:
-                    xml_bytes = audio.podcast_feed(cfg.data_dir, store=store, base_url=base_url)
-                else:
-                    xml_bytes = audio.podcast_feed(cfg.data_dir, store=store)
+                xml_bytes = audio.podcast_feed(cfg.data_dir, store=store, base_url=base_url)
                 self._send(HTTPStatus.OK, xml_bytes, "application/rss+xml; charset=utf-8")
                 return
 

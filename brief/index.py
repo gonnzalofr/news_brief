@@ -20,13 +20,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from .model import Brief
+from .store import file_lock, load_brief_file, valid_date
+
 try:
     import fcntl
 except ImportError:  # Windows: fall back to in-process _RWGate
     fcntl = None  # type: ignore[assignment]
-
-from .model import Brief
-from .store import file_lock, load_brief_file, valid_date
 
 log = logging.getLogger(__name__)
 

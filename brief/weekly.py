@@ -1270,7 +1270,6 @@ def api_payload(store: Store, week_id: str | None, base_url: str = "") -> dict |
 # --- Broadsheet HTML rendering (zero inline <script> for strict SHA-256 CSP) ---
 
 _WEEKLY_CSS = """
-<style>
 .wk-sec { margin-top: var(--section); scroll-margin-top: 24px; }
 .wk-sec:first-of-type { margin-top: 0; }
 .wk-head {
@@ -1346,7 +1345,6 @@ _WEEKLY_CSS = """
   .wk-essay, .wk-theme, .wk-watch, .wk-reads li, .wk-days li, .wk-list li { break-inside: avoid; page-break-inside: avoid; }
   .wk-watch { background: #ffffff !important; border-left-color: #111111; border-top: 1px solid #cccccc; border-bottom: 1px solid #cccccc; }
 }
-</style>
 """
 
 
@@ -1646,39 +1644,29 @@ def render_weekly_page(
         if edition.narrative is not None
         else "Compiled automatically from the week’s briefs."
     )
-    nav: list[str] = []
-    if prev_week:
-        nav.append(f'<a href="/weekly/{e(prev_week)}">‹ {e(_week_nav_label(prev_week))}</a>')
-    nav.append('<a href="/">Latest brief</a>')
-    nav.append('<a href="/archive">All briefs</a>')
-    nav.append('<a href="/topics">Topics</a>')
-    nav.append('<a href="/search">Search</a>')
-    if next_week:
-        nav.append(f'<a href="/weekly/{e(next_week)}">{e(_week_nav_label(next_week))} ›</a>')
+    prev_link = (f"/weekly/{prev_week}", f"‹ {_week_nav_label(prev_week)}") if prev_week else None
+    next_link = (f"/weekly/{next_week}", f"{_week_nav_label(next_week)} ›") if next_week else None
 
     foot = (
         f'<footer class="foot"><p>About {mins} minute{"s" if mins != 1 else ""}. '
         f'{edition.total_stories} {story_word} across {edition.brief_count} {brief_word} ({edition.candidates} items reviewed). '
         f"{by_line}</p>"
-        f'<nav aria-label="Weekly navigation">{"".join(nav)}</nav></footer>'
+        f'{render.footer_nav(current="/weekly", prev_link=prev_link, next_link=next_link)}</footer>'
     )
 
-    body = f'{_WEEKLY_CSS}<main class="sheet" id="content">{plate}{bar}{"".join(sections)}{foot}</main>'
+    body = f'<main class="sheet" id="content">{plate}{bar}{"".join(sections)}{foot}</main>'
     title = f"The Week in Brief, {_week_range_text(edition.start_date, edition.end_date)} · Morning Brief"
-    return render._page(title, body, tweaks)
+    return render._page(title, body, tweaks, extra_css=_WEEKLY_CSS)
 
 
 def render_empty_weekly(tweaks: bool = False) -> str:
     body = (
-        f'{_WEEKLY_CSS}<main class="sheet" id="content">'
+        '<main class="sheet" id="content">'
         '<header class="plate"><div class="k">Sunday Edition</div><h1 class="n">The Week in Brief</h1></header>'
         '<p class="empty">No weekly edition yet. The first one appears once daily briefs arrive.</p>'
-        '<footer class="foot"><nav aria-label="Weekly navigation">'
-        '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/topics">Topics</a><a href="/search">Search</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav(current="/weekly")}</footer></main>'
     )
-    return render._page("The Week in Brief · Morning Brief", body, tweaks)
+    return render._page("The Week in Brief · Morning Brief", body, tweaks, extra_css=_WEEKLY_CSS)
 
 
 def render_route(store: Store, tz: ZoneInfo, week_id: str | None, tweaks: bool = False) -> str | None:
@@ -1698,21 +1686,6 @@ def render_route(store: Store, tz: ZoneInfo, week_id: str | None, tweaks: bool =
         return render_empty_weekly(tweaks)
     prev_w, next_w = week_neighbours(edition.week, weeks)
     return render_weekly_page(edition, tz, prev_w, next_w, tweaks)
-
-
-def with_footer_link(html: str) -> str:
-    """Insert a Weekly navigation link into the page's footer nav without modifying render.py."""
-    marker = '<footer class="foot">'
-    idx = html.rfind(marker)
-    if idx == -1 or 'href="/weekly"' in html[idx:]:
-        return html
-    head, tail = html[:idx], html[idx:]
-    anchor = '<a href="/archive">All briefs</a>'
-    if anchor in tail:
-        tail = tail.replace(anchor, f'{anchor}<a href="/weekly">Weekly</a>', 1)
-    elif "</nav></footer>" in tail:
-        tail = tail.replace("</nav></footer>", '<a href="/weekly">Weekly</a></nav></footer>', 1)
-    return head + tail
 
 
 # --- CLI integration (fetch-weekly, ingest-weekly) ---

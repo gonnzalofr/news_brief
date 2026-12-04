@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import feeds, llm, notify, prompt
+from . import audio, feeds, llm, notify, prompt
 from .config import Config
 from .model import Brief, from_model, iso, without_model
 from .store import Store
@@ -159,8 +159,26 @@ def publish(
     if on_published is not None:
         try:
             on_published(brief)
-        except Exception:
-            log.exception("on_published hook failed for %s", brief.date)
+        except Exception as exc:
+            detail = llm.scrub_secrets(str(exc), _cfg_secrets(cfg))
+            log.error("on_published hook failed for %s: %s: %s", brief.date, type(exc).__name__, detail)
+
+    if cfg.tts_auto and cfg.tts_url and brief.stories:
+        try:
+            audio.generate_audio(brief, cfg)
+        except Exception as exc:
+            tts_secrets = list(_cfg_secrets(cfg))
+            if cfg.tts_url:
+                try:
+                    parts = urlsplit(cfg.tts_url)
+                    if parts.password:
+                        tts_secrets.append(parts.password)
+                    if parts.username:
+                        tts_secrets.append(parts.username)
+                except ValueError:
+                    pass
+            detail = llm.scrub_secrets(str(exc), tts_secrets)
+            log.error("Automatic audio synthesis failed for %s: %s: %s", brief.date, type(exc).__name__, detail)
 
     return pushed
 

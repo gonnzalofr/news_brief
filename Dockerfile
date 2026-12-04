@@ -18,10 +18,10 @@ COPY --from=test /app/brief /app/brief
 COPY --from=test /app/samples /app/samples
 COPY --from=test /app/VERSION /app/VERSION
 RUN mkdir /data && chown 10001:10001 /data
-ENV DATA_DIR=/data HOST=0.0.0.0 PORT=4960
+ENV DATA_DIR=/data HOST=0.0.0.0 PORT=4960 SQLITE_TMPDIR=/data
 VOLUME /data
 USER 10001:10001
 EXPOSE 4960
 HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
-  CMD ["python", "-c", "import http.client, sys; c = http.client.HTTPConnection('127.0.0.1', 4960, timeout=4); c.request('GET', '/healthz'); r = c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 200 else 1)"]
+  CMD ["python", "-c", "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('PORT', '4960')), timeout=4); c.request('GET', '/healthz'); r = c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 200 else 1)"]
 CMD ["python", "-m", "brief", "serve"]

@@ -1,32 +1,41 @@
 # The morning brief (github.com/gonnzalofr/news_brief, image ghcr.io/gonnzalofr/news-brief).
 # Every morning at BRIEF_TIME it reads the FT's and other outlets' public feeds, has Claude (or Gemini, or OpenAI)
 # write the brief, keeps it, and pushes the top three headlines through ntfy. Its page is
-# reached through a Tailscale Service (docs/network.md). The homelab only runs it: one port,
-# one volume, /healthz and /readyz.
+# reached through a private reverse proxy or Tailscale Service. One port, one volume,
+# /healthz and /readyz.
 #
 # With BRIEF_MODE=external the service writes no brief itself: an agent on the machine does,
 # through the container (README, "Written by an agent"):
 #   docker exec news-brief python -m brief fetch > items.json
 #   docker exec -i news-brief python -m brief ingest --model claude < answer.json
 #
-# This file is the one for the homelab repository's services/news-brief/:
-#   cp .env.example .env && chmod 600 .env    # then fill it in
+# Copy .env.example to .env beside this file (chmod 600 .env), fill it in, and run:
 #   docker compose up -d
 name: news-brief
 
 services:
   news-brief:
-    image: ghcr.io/gonnzalofr/news-brief:0.5.0
+    image: ghcr.io/gonnzalofr/news-brief:0.6.0
     container_name: news-brief
     restart: unless-stopped
-    # A ceiling, so a leak here can't take the machine's memory from the others.
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - "/tmp:noexec,nosuid,size=32m"
+    # Ceilings, so a leak or runaway process can't starve other services on the host.
     mem_limit: 256m
+    pids_limit: 128
     # Settings listed one by one, not passed as a whole .env: an empty PORT= in an env_file
     # would replace the image's own value.
     environment:
       TZ: ${TZ:-Europe/Amsterdam}
       BRIEF_TIME: ${BRIEF_TIME:-07:00}
       BRIEF_MODE: ${BRIEF_MODE:-}
+      MAX_WINDOW_HOURS: ${MAX_WINDOW_HOURS:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
       ANTHROPIC_EFFORT: ${ANTHROPIC_EFFORT:-}
@@ -37,20 +46,27 @@ services:
       NTFY_URL: ${NTFY_URL:-}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
       BRIEF_URL: ${BRIEF_URL:-}
+      TTS_URL: ${TTS_URL:-}
+      TTS_VOICE: ${TTS_VOICE:-}
+      TTS_FORMAT: ${TTS_FORMAT:-}
+      TTS_API_KEY: ${TTS_API_KEY:-}
+      TTS_MODEL: ${TTS_MODEL:-}
+      TTS_AUTO: ${TTS_AUTO:-}
       SOURCES_FILE: ${SOURCES_FILE:-}
       BRIEF_TWEAKS: ${BRIEF_TWEAKS:-}
     ports:
-      # The machine's own loopback only: the way Tailscale Services reaches it.
+      # The machine's own loopback only: reached through the host's private proxy.
       - "127.0.0.1:4960:4960"
     volumes:
-      # One JSON file per brief, and state.json. Small; worth keeping as the archive.
+      # Brief JSON files, SQLite FTS5 index, saved reading list, audio briefings, and state.json.
       - news-brief-data:/data
 
 volumes:
   news-brief-data:
     name: news-brief-data
 
-networks:
-  default:
-    name: homelab
-    external: true
+# Optional: attach to an existing shared reverse-proxy network on your host.
+# networks:
+#   default:
+#     name: homelab
+#     external: true

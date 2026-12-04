@@ -76,7 +76,7 @@ class JobTest(unittest.TestCase):
 
     def test_next_window_starts_where_the_last_one_ended(self):
         self.run_job([Fake("Claude", ANSWER)])
-        start, end = job.window(self.store, self.cfg, NOW + timedelta(days=1))
+        start, _ = job.window(self.store, self.cfg, NOW + timedelta(days=1))
         self.assertEqual(start, NOW)
 
     def test_page_escapes_model_text_and_links_related_stories(self):
