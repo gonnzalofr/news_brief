@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.0 (4 Dec 2026)
+
+Search and topics, feeds, the Sunday weekly edition, a synced reading list, morning audio briefings, and a comprehensive security, reliability, and editorial UX hardening pass.
+
+### Features
+
+- **Search, topic index, and SQLite FTS5 sidecar (`brief/index.py`)**: incremental full-text search at `/search`, topic directory at `/topics`, and per-topic timelines at `/topic/<slug>`, backed by a rebuildable `DATA_DIR/index.sqlite3` database synced automatically from `DATA_DIR/briefs/*.json`.
+- **Syndication & JSON APIs (`brief/syndication.py`)**: Atom 1.0 (`/feed.xml`), JSON Feed 1.1 (`/feed.json`), single-brief JSON (`/api/brief/<YYYY-MM-DD>.json`), canonical Markdown (`/api/brief/<YYYY-MM-DD>.md`), and status telemetry (`/api/status.json`), with feed autodiscovery links in every page's `<head>`.
+- **Sunday weekly edition (`brief/weekly.py`)**: automatic ISO-week compilation at `/weekly` and `/weekly/<YYYY-Www>` (plus `/api/weekly/latest.json` and `/api/weekly/<YYYY-Www>.json`), with optional narrative synthesis via `python -m brief fetch-weekly` and `ingest-weekly`.
+- **Synced reading list & canonical Markdown / Obsidian export (`brief/saved.py`, `brief/export.py`)**: bookmark stories and reads into `DATA_DIR/saved.json`, manage them at `/saved`, `/api/saved*`, or `python -m brief saved`, and export deterministic YAML-frontmatter Obsidian notes via `python -m brief export` (`--markdown` or `--obsidian DIR`), `GET /api/brief/<date>.md`, or one-click copy in the browser.
+- **Morning audio briefing & private podcast RSS (`brief/audio.py`)**: British-English newsreader script compiler, OpenAI-compatible / Piper / Kokoro HTTP TTS synthesis (`python -m brief audio`), HTTP `Range` audio serving at `/audio/<date>.<ext>`, private RSS 2.0 + iTunes podcast feed at `/podcast.xml`, and opt-in best-effort automatic synthesis via `TTS_AUTO=1`.
+- **CLI utilities**: `python -m brief check-sources` (validates every configured feed without mutating state), `--skip-if-today` on `fetch`, `--fetch-id` and `--dry-run` on `ingest`, and `--version`.
+
+### Editorial UX & Accessibility
+
+- Replaced the unlabelled floating read checkbox ("white cube") with a calm, labelled `Mark read` / `Read` button inside each story's `.rel` metadata row alongside `Save`, keeping the `#NN` + weight-meter gutter uncluttered.
+- Unified footer navigation (`render.footer_nav()`) and moved every page stylesheet (including `/saved`, `/weekly`, `/search`, `/topics`, and `BRIEF_TWEAKS=1`) into `<head>` so zero `<style>` tags appear inside `<body>`.
+- Added British unpadded dates (`2 Nov`, `4 Dec 2026`), `:focus-visible` outlines across all interactive controls, improved contrast for empty weight-meter bars and visited links, print stylesheets, and canonical URL/ID matching between brief save buttons and `/api/saved`.
+
+### Security, Reliability & Operations
+
+- **Pipeline hardening**: SSRF protection with DNS pinning, CGNAT/NAT64 blocking, and redirect validation on public feeds (`brief/feeds.py`); slow-loris monotonic transfer deadlines and bounded wire/decompressed 5 MiB feed caps; conditional `ETag`/`If-Modified-Since` caching; XML entity-expansion rejection; no-retry LLM clients (`max_retries=0`) with bounded 180 s timeouts and unified secret scrubbing (`llm.scrub_secrets`); advisory file locks (`fcntl.flock` + `threading.Lock`) and fsynced atomic writes across briefs, state, pending, saved, and audio stores; catch-up retry on scheduler failure.
+- **Storage, server & TTS hardening**: corruption-safe SQLite FTS5 recovery (preserving non-corruption errors, `PRAGMA temp_store = MEMORY`, and `SQLITE_TMPDIR=/data`), streaming 64 KiB TTS downloads with redirect blocking (`_NoRedirectHandler`), audio magic-byte validation, and bounded HTTP server concurrency (`MAX_WORKERS=64`, strict SHA-256 CSP across all routes, SVG CSP on `/favicon.svg`, CSRF origin/scheme checks, RFC 9112 framing checks).
+- **CI, Docker & Superpowers workflow**: pinned `ruff` linting in CI, hardened read-only container smoke tests covering every route, `PORT`-aware Docker `HEALTHCHECK`, hardened `deploy/compose.yaml`, complete `.env.example`, and documented Superpowers spec/plan/TDD workflow in `AGENTS.md` and `docs/superpowers/`.
+
 ## 0.5.0 (25 Nov 2026)
 
 Only what the reader can open.
