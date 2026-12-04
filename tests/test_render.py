@@ -84,6 +84,9 @@ class SafeUrlTest(unittest.TestCase):
             "//evil.example/payload",
             "https:///missing-host",
             "http:example.com",
+            "http://[bad",
+            "http://[::1",
+            "https://example.com:notaport/news",
             "",
             "   ",
             None,
@@ -253,6 +256,124 @@ class ReaderUxTest(unittest.TestCase):
         self.assertIn('data-read="s-2"', page)
         self.assertIn('data-brief-date="2026-11-23"', page)
         self.assertIn("brief-read:", page)
+
+    def test_white_cube_removed_and_replaced_by_labelled_read_btn_in_rel(self):
+        page = render.brief_page(_sample_brief(), TZ)
+
+        # Old .mark checkbox / white cube is completely gone from HTML and CSS
+        self.assertFalse(hasattr(render, "_read_box"))
+        self.assertNotIn('class="mark"', page)
+        self.assertNotIn(".mark", render.CSS)
+        self.assertNotIn("margin-left: -12px", render.CSS)
+        self.assertNotIn("margin-right: -12px", render.CSS)
+
+        # Lead .top has NO read control; lead .rel has .read-btn alongside .save-btn
+        lead_html = re.search(r'<article class="lead"[^>]*>(.*?)</article>', page, re.S).group(1)
+        top_html = re.search(r'<div class="top">(.*?)</div>', lead_html, re.S).group(1)
+        lead_rel = re.search(r'<div class="rel">(.*?)</div>', lead_html, re.S).group(1)
+        self.assertNotIn("data-read=", top_html)
+        self.assertIn('class="read-btn"', lead_rel)
+        self.assertIn('class="save-btn"', lead_rel)
+        self.assertIn('data-read="s-1"', lead_rel)
+        self.assertIn('aria-pressed="false"', lead_rel)
+        self.assertIn('aria-label="Mark as read: Lead story headline"', lead_rel)
+        self.assertIn("<span>Mark read</span></button>", lead_rel)
+
+        # Index .item .no keeps only #NN + meter (clean gutter); .read-btn lives in .rel
+        item_html = re.search(r'<article class="item"[^>]*>(.*?)</article>', page, re.S).group(1)
+        no_html = re.search(r'<div class="no">(.*?)</div>', item_html, re.S).group(1)
+        item_rel = re.search(r'<div class="rel">(.*?)</div>', item_html, re.S).group(1)
+        self.assertNotIn("data-read=", no_html)
+        self.assertNotIn("<button", no_html)
+        self.assertIn("<span>#02</span>", no_html)
+        self.assertIn('class="meter"', no_html)
+        self.assertIn('class="read-btn"', item_rel)
+        self.assertIn('class="save-btn"', item_rel)
+        self.assertIn('data-read="s-2"', item_rel)
+        self.assertIn('aria-label="Mark as read: Second story headline"', item_rel)
+
+        # CSS styling: opacity 0.72, touch target, print hiding, READER_JS updates
+        self.assertIn("opacity: 0.72;", render.CSS)
+        self.assertNotIn("opacity: 0.56;", render.CSS)
+        print_css = render.CSS.split("@media print", 1)[1]
+        self.assertIn(".read-btn", print_css)
+        self.assertIn("Mark as unread: ", render.READER_JS)
+        self.assertIn('"Read"', render.READER_JS)
+        self.assertIn('"Mark read"', render.READER_JS)
+
+    def test_head_extra_css_feed_autodiscovery_and_unified_footer_nav(self):
+        page = render._page("Title", '<main id="content">Body</main>', False, extra_css=".custom-rule { color: red; }")
+        head, body = page.split("</head>", 1)
+        self.assertIn(".custom-rule { color: red; }", head)
+        self.assertNotIn(".custom-rule", body)
+        self.assertIn('<link rel="alternate" type="application/atom+xml" title="Morning Brief (Atom)" href="/feed.xml">', head)
+        self.assertIn('<link rel="alternate" type="application/feed+json" title="Morning Brief (JSON Feed)" href="/feed.json">', head)
+        self.assertIn('<link rel="alternate" type="application/rss+xml" title="Morning Brief Podcast" href="/podcast.xml">', head)
+
+        nav = render.footer_nav(current="/archive", prev_link=("/2026-11-21", "‹ Prev"), next_link=("/2026-11-23", "Next ›"))
+        self.assertIn('<nav aria-label="Brief navigation">', nav)
+        self.assertIn('<a href="/2026-11-21">‹ Prev</a>', nav)
+        self.assertIn('<a href="/2026-11-23">Next ›</a>', nav)
+        self.assertNotIn('href="/archive"', nav)
+        for href in ("/", "/weekly", "/topics", "/search", "/saved", "/feed.xml", "/podcast.xml"):
+            self.assertIn(f'href="{href}"', nav)
+
+        # Used in brief_page and archive_page
+        bp = render.brief_page(_sample_brief(), TZ, prev_date="2026-11-22", next_date="2026-11-24")
+        for href in ("/archive", "/weekly", "/topics", "/search", "/saved", "/feed.xml", "/podcast.xml"):
+            self.assertIn(f'href="{href}"', bp)
+        ap = render.archive_page([("2026-11-23", "Headline", 1)])
+        self.assertNotIn('href="/archive"', ap)
+        for href in ("/", "/weekly", "/topics", "/search", "/saved", "/feed.xml", "/podcast.xml"):
+            self.assertIn(f'href="{href}"', ap)
+
+    def test_save_js_canonical_markdown_endpoint_error_status_and_graceful_unhide(self):
+        page = render.brief_page(_sample_brief(), TZ)
+        self.assertIn('aria-live="polite"', page)
+        self.assertIn('data-save-status', page)
+        self.assertIn("/api/brief/", render.SAVE_JS)
+        self.assertIn(".md", render.SAVE_JS)
+        self.assertIn("Could not save", render.SAVE_JS)
+        # copyText verifies execCommand("copy") return value so failures never flash Copied
+        self.assertIn('document.execCommand("copy")', render.SAVE_JS)
+        self.assertIn("if (!ok) throw", render.SAVE_JS)
+        # Prefetches canonical Markdown and preserves synchronous user activation on click
+        self.assertIn("prefetchedMd", render.SAVE_JS)
+        self.assertIn("ClipboardItem", render.SAVE_JS)
+        self.assertNotIn('copyBtn.addEventListener("click", async', render.SAVE_JS)
+        # Catch handler still unhides save buttons on transient GET /api/saved error
+        catch_part = render.SAVE_JS.split("/api/saved?status=active", 1)[1].split("main.addEventListener", 1)[0]
+        self.assertIn(".catch(", catch_part)
+        self.assertIn("hidden = false", catch_part.split(".catch(", 1)[1])
+
+    def test_focus_visible_empty_contrast_and_british_unpadded_dates(self):
+        from datetime import date
+
+        self.assertEqual(render.short_date(date(2026, 11, 1)), "1 Nov")
+        self.assertEqual(render.short_date(date(2026, 11, 22)), "22 Nov")
+        self.assertIn("a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible", render.CSS)
+        self.assertNotIn("--empty: #cfc6b8;", render.CSS)
+        self.assertNotIn("--empty: #433e36;", render.CSS)
+        self.assertIn("--visited: #3f3a33;", render.CSS)
+        self.assertNotIn("--visited: #524c44;", render.CSS)
+
+        single_digit_brief = _sample_brief(
+            date="2026-11-02",
+            issued="2026-11-02T07:00:00+01:00",
+            window_start="2026-11-01T07:00:00+01:00",
+            window_end="2026-11-02T07:00:00+01:00",
+        )
+        page = render.brief_page(single_digit_brief, TZ, prev_date="2026-11-01", next_date="2026-11-03")
+        self.assertIn("<title>Morning Brief, Mon 2 Nov</title>", page)
+        self.assertIn("‹ Sunday 1 Nov</a>", page)
+        self.assertIn("Tuesday 3 Nov ›</a>", page)
+        self.assertNotIn("01 Nov", page)
+        self.assertNotIn("02 Nov", page)
+        self.assertNotIn("03 Nov", page)
+
+        arch = render.archive_page([("2026-11-01", "First of November", 2)])
+        self.assertIn("Sun 1 Nov 2026", arch)
+        self.assertNotIn("Sun 01 Nov 2026", arch)
 
     def test_empty_brief_omits_reader_controls(self):
         empty = _sample_brief(stories=[], lines=[], reads=[])
