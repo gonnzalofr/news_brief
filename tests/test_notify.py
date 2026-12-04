@@ -1,3 +1,4 @@
+import http.client
 import json
 import tempfile
 import threading
@@ -24,10 +25,10 @@ def _serve(handler_cls):
 
 class NotifyTest(unittest.TestCase):
     def test_empty_or_invalid_url_returns_false_without_network(self):
-        with mock.patch("brief.notify.urllib.request.urlopen") as m_open:
+        with mock.patch("brief.notify.urllib.request.build_opener") as m_opener:
             for bad in ("", "ftp://ntfy.example/topic", "javascript:alert(1)/topic", "https:///topic", "https://ntfy.example/"):
                 self.assertFalse(notify.send(bad, "tok", "Title", "Body"), bad)
-            m_open.assert_not_called()
+            m_opener.assert_not_called()
 
     def test_send_posts_json_payload_and_bearer_token(self):
         received = []
@@ -65,7 +66,7 @@ class NotifyTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
-    def test_send_retries_transient_5xx_and_recovers(self):
+    def test_send_retries_transient_5xx_with_jitter_and_recovers(self):
         statuses = [503, 502, 200]
         calls = 0
 
@@ -84,24 +85,30 @@ class NotifyTest(unittest.TestCase):
 
         httpd, base = _serve(Handler)
         try:
-            with mock.patch("brief.notify.time.sleep") as m_sleep:
+            with (
+                mock.patch("brief.notify.random.uniform", side_effect=[0.1, 0.2]),
+                mock.patch("brief.notify.time.sleep") as m_sleep,
+            ):
                 ok = notify.send(f"{base}/alerts", "", "Brief", "Ready", retries=3, backoff=0.5)
             self.assertTrue(ok)
             self.assertEqual(calls, 3)
-            self.assertEqual([c.args[0] for c in m_sleep.call_args_list], [0.5, 1.0])
+            self.assertEqual([round(c.args[0], 3) for c in m_sleep.call_args_list], [0.6, 1.2])
         finally:
             httpd.shutdown()
             httpd.server_close()
 
     def test_send_retries_network_error_until_exhausted_then_returns_false(self):
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = urllib.error.URLError("connection reset")
         with (
-            mock.patch("brief.notify.urllib.request.urlopen", side_effect=urllib.error.URLError("connection reset")) as m_open,
+            mock.patch("brief.notify.urllib.request.build_opener", return_value=fake_opener),
+            mock.patch("brief.notify.random.uniform", side_effect=[0.05, 0.1]),
             mock.patch("brief.notify.time.sleep") as m_sleep,
         ):
             ok = notify.send("https://ntfy.example/alerts", "", "Brief", "Ready", retries=2, backoff=0.25)
         self.assertFalse(ok)
-        self.assertEqual(m_open.call_count, 3)
-        self.assertEqual([c.args[0] for c in m_sleep.call_args_list], [0.25, 0.5])
+        self.assertEqual(fake_opener.open.call_count, 3)
+        self.assertEqual([round(c.args[0], 3) for c in m_sleep.call_args_list], [0.3, 0.6])
 
     def test_send_does_not_retry_permanent_4xx(self):
         calls = 0
@@ -125,6 +132,145 @@ class NotifyTest(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(calls, 1)
             m_sleep.assert_not_called()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_send_rejects_invalid_token_upfront_and_scrubs_logs(self):
+        with (
+            mock.patch("brief.notify.urllib.request.build_opener") as m_opener,
+            self.assertLogs("brief.notify", level="WARNING") as cm,
+        ):
+            for bad_tok in ("tok\r\nX-Evil: 1", "tok\n", "tok\x00", "tok-café", "tok with space"):
+                self.assertFalse(notify.send("https://ntfy.example/secret-topic", bad_tok, "Brief", "Body"))
+        m_opener.assert_not_called()
+        for line in cm.output:
+            self.assertNotIn("tok", line)
+            self.assertNotIn("secret-topic", line)
+
+        # Query params and URL-encoded tokens are also scrubbed via shared llm.scrub_secrets.
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = urllib.error.URLError("failed https://ntfy.example/ok?auth=secret99&token=tk%2B1")
+        with (
+            mock.patch("brief.notify.urllib.request.build_opener", return_value=fake_opener),
+            self.assertLogs("brief.notify", level="WARNING") as cm_q,
+        ):
+            self.assertFalse(notify.send("https://ntfy.example/ok", "tk+1", "Brief", "Body", retries=0))
+        for line in cm_q.output:
+            self.assertNotIn("secret99", line)
+            self.assertNotIn("tk%2B1", line)
+            self.assertNotIn("/ok", line)
+
+        # Non-retryable invalid header/URL errors are not retried and secrets are scrubbed from warnings.
+        for exc in (
+            ValueError("Invalid header value b'Bearer tk-secret-99' for https://ntfy.example/hidden-topic"),
+            http.client.InvalidURL("URL https://ntfy.example/hidden-topic has invalid control chars tk-secret-99"),
+        ):
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = exc
+            with (
+                mock.patch("brief.notify.urllib.request.build_opener", return_value=fake_opener),
+                mock.patch("brief.notify.time.sleep") as m_sleep,
+                self.assertLogs("brief.notify", level="WARNING") as cm2,
+            ):
+                self.assertFalse(notify.send("https://ntfy.example/hidden-topic", "tk-secret-99", "Brief", "Body", retries=3))
+            self.assertEqual(fake_opener.open.call_count, 1)
+            m_sleep.assert_not_called()
+            for line in cm2.output:
+                self.assertNotIn("tk-secret-99", line)
+                self.assertNotIn("hidden-topic", line)
+
+    def test_send_blocks_redirects_without_leaking_auth(self):
+        redirected_hits = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                redirected_hits.append(("GET", dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self):
+                redirected_hits.append(("POST", dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+
+        target_httpd, target_base = _serve(TargetHandler)
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", f"{target_base}/leak")
+                self.end_headers()
+
+        redir_httpd, redir_base = _serve(RedirectHandler)
+        try:
+            ok = notify.send(f"{redir_base}/topic", "secret-bearer", "Title", "Body", retries=1)
+            self.assertFalse(ok)
+            self.assertEqual(redirected_hits, [])
+        finally:
+            redir_httpd.shutdown()
+            redir_httpd.server_close()
+            target_httpd.shutdown()
+            target_httpd.server_close()
+
+    def test_send_supports_reverse_proxied_subpath_urls(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append((self.path, body))
+                self.send_response(200)
+                self.end_headers()
+
+        httpd, base = _serve(Handler)
+        try:
+            ok = notify.send(f"{base}/ntfy/my-topic", "", "Title", "Body")
+            self.assertTrue(ok)
+            self.assertEqual(received, [("/ntfy/", {"topic": "my-topic", "title": "Title", "message": "Body", "priority": 3, "tags": []})])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_send_honors_retry_after_on_429(self):
+        calls = 0
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                nonlocal calls
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                calls += 1
+                if calls == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "7")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+
+        httpd, base = _serve(Handler)
+        try:
+            with mock.patch("brief.notify.time.sleep") as m_sleep:
+                ok = notify.send(f"{base}/alerts", "", "Brief", "Ready", retries=2, backoff=0.5)
+            self.assertTrue(ok)
+            self.assertEqual(calls, 2)
+            self.assertEqual([c.args[0] for c in m_sleep.call_args_list], [7.0])
         finally:
             httpd.shutdown()
             httpd.server_close()

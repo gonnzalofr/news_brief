@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from datetime import datetime, timedelta
 from typing import Callable
+from urllib.parse import urlsplit
 
 from . import feeds, llm, notify, prompt
 from .config import Config
@@ -18,17 +20,64 @@ class NoFeeds(RuntimeError):
     """Every feed failed: there is nothing to write a brief from."""
 
 
+def _cfg_secrets(cfg: Config) -> tuple[str, ...]:
+    out: list[str] = [
+        cfg.anthropic_key,
+        cfg.gemini_key,
+        cfg.openai_key,
+        cfg.ntfy_token,
+        cfg.tts_api_key,
+    ]
+    if cfg.ntfy_url:
+        out.append(cfg.ntfy_url)
+        stripped = cfg.ntfy_url.rstrip("/")
+        if stripped != cfg.ntfy_url:
+            out.append(stripped)
+        try:
+            path = urlsplit(cfg.ntfy_url).path.rstrip("/")
+        except ValueError:
+            path = ""
+        if path:
+            topic = path.rsplit("/", 1)[-1]
+            if topic:
+                out.append(f"/{topic}")
+                if len(topic) >= 4:
+                    out.append(topic)
+    return tuple(s for s in out if s)
+
+
+def _accepts_cache_path(fn: Callable) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "cache_path" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _unlocked_feed_errored(cfg: Config, failures: list[str]) -> bool:
+    feed_lines = [f.lower() for f in failures if f.lower().startswith("feed ")]
+    if not feed_lines:
+        return False
+    for s in cfg.sources:
+        if not s.unlocked or not s.unlocked_label:
+            continue
+        prefix = f"feed {s.name} {s.unlocked_label}:".lower()
+        if any(line.startswith(prefix) for line in feed_lines):
+            return True
+    return False
+
+
 def window(store: Store, cfg: Config, now: datetime) -> tuple[datetime, datetime]:
     """From where the previous day's brief stopped to now; 24 hours for the first one, at most 72."""
     today = now.astimezone(cfg.tz).date().isoformat()
     earliest = now - timedelta(hours=cfg.max_window_hours)
     prev = store.latest_before(today)
     start = datetime.fromisoformat(prev.window_end) if prev else now - timedelta(hours=24)
-    return max(start, earliest), now
+    return min(max(start, earliest), now), now
 
 
 def collect(
-    cfg: Config, store: Store, now: datetime, push: bool = True, fetch: Callable = feeds.fetch, send: Callable = notify.send
+    cfg: Config, store: Store, now: datetime, push: bool = True, fetch: Callable | None = None, send: Callable = notify.send
 ) -> tuple[datetime, datetime, list[feeds.Article], list[str], list[str]]:
     """The window, the articles for the brief, the feeds that failed and the ids now unlocked.
 
@@ -38,9 +87,14 @@ def collect(
     """
     store.set_state(last_attempt=iso(now))
     start, end = window(store, cfg, now)
-    articles, feed_errors = fetch(cfg.sources)
+    fetch_fn = feeds.fetch if fetch is None else fetch
+    if fetch_fn is feeds.fetch and _accepts_cache_path(fetch_fn):
+        articles, feed_errors = fetch_fn(cfg.sources, cache_path=store.root / "feed-cache.json")
+    else:
+        articles, feed_errors = fetch_fn(cfg.sources)
     if not articles:
-        msg = "Every feed failed: " + "; ".join(feed_errors)[:500]
+        scrubbed_errors = llm.scrub_secrets("; ".join(feed_errors), _cfg_secrets(cfg))
+        msg = "Every feed failed: " + scrubbed_errors[:500]
         store.set_state(last_error=msg)
         if push:
             send(cfg.ntfy_url, cfg.ntfy_token, "Morning brief failed", msg, priority=4, tags=["warning"])
@@ -57,16 +111,58 @@ def collect(
 
 
 def publish(
-    cfg: Config, store: Store, brief: Brief, push: bool = True, send: Callable = notify.send, unlocked: list[str] | None = None
+    cfg: Config,
+    store: Store,
+    brief: Brief,
+    push: bool = True,
+    send: Callable = notify.send,
+    unlocked: list[str] | None = None,
+    *,
+    now: datetime | None = None,
+    before_push: Callable[[], None] | None = None,
+    on_published: Callable[[Brief], None] | None = None,
 ) -> bool:
     """Saves the brief, records the success (and the ids unlocked when it was fetched), and pushes it.
 
     True when the push went out.
     """
+    secrets = _cfg_secrets(cfg)
+    brief.failures = [llm.scrub_secrets(f, secrets) for f in brief.failures]
     store.save(brief)
-    seen = {} if unlocked is None else {"unlocked_seen": unlocked}
-    store.set_state(last_success=brief.issued, last_error="", last_writer=brief.writer, **seen)
-    return _push(cfg, brief, send) if push else False
+
+    if now is not None:
+        ref_day = now.astimezone(cfg.tz).date().isoformat()
+    else:
+        try:
+            ref_day = datetime.fromisoformat(brief.issued).astimezone(cfg.tz).date().isoformat()
+        except ValueError:
+            ref_day = datetime.now(cfg.tz).date().isoformat()
+    is_backfill = brief.date < ref_day
+
+    if not is_backfill:
+        seen: dict[str, object] = {}
+        if unlocked is not None:
+            errored = _unlocked_feed_errored(cfg, brief.failures)
+            if errored:
+                existing = list(store.state().get("unlocked_seen") or [])
+                if unlocked:
+                    seen["unlocked_seen"] = sorted(set(existing) | set(unlocked))
+            else:
+                seen["unlocked_seen"] = unlocked
+        store.set_state(last_success=brief.issued, last_error="", last_writer=brief.writer, **seen)
+
+    if before_push is not None:
+        before_push()
+
+    pushed = _push(cfg, brief, send) if push else False
+
+    if on_published is not None:
+        try:
+            on_published(brief)
+        except Exception:
+            log.exception("on_published hook failed for %s", brief.date)
+
+    return pushed
 
 
 def run(
@@ -74,21 +170,25 @@ def run(
     store: Store,
     now: datetime | None = None,
     push: bool = True,
-    fetch: Callable = feeds.fetch,
+    fetch: Callable | None = None,
     chain: list | None = None,
     send: Callable = notify.send,
+    *,
+    on_published: Callable[[Brief], None] | None = None,
 ) -> Brief:
     now = (now or datetime.now(cfg.tz)).astimezone(cfg.tz)
     start, end, candidates, feed_errors, unlocked = collect(cfg, store, now, push, fetch, send)
 
+    secrets = _cfg_secrets(cfg)
     stories, lines, reads, writer, failures = [], [], [], "", []
-    if candidates:
+    if any(a.readable for a in candidates):
         outcome = llm.write(
             chain if chain is not None else llm.providers(cfg),
             prompt.SYSTEM,
             prompt.user_message(candidates, cfg.tz, start, end),
             prompt.SCHEMA,
             check=lambda data: from_model(data, candidates),
+            secrets=secrets,
         )
         failures = outcome.failures
         if outcome.value:
@@ -97,6 +197,7 @@ def run(
         else:
             stories = without_model(candidates)
 
+    all_failures = [llm.scrub_secrets(f, secrets) for f in failures + [f"feed {x}" for x in feed_errors]]
     brief = Brief(
         date=now.date().isoformat(),
         issued=iso(now),
@@ -107,9 +208,9 @@ def run(
         lines=lines,
         reads=reads,
         writer=writer,
-        failures=failures + [f"feed {x}" for x in feed_errors],
+        failures=all_failures,
     )
-    publish(cfg, store, brief, push, send, unlocked)
+    publish(cfg, store, brief, push, send, unlocked, now=now, on_published=on_published)
     return brief
 
 

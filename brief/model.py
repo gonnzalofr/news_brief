@@ -18,6 +18,17 @@ def _known(cls: type, d: dict) -> dict:
     return {k: v for k, v in d.items() if k in names}
 
 
+def _origin_defaults(known: dict) -> dict:
+    """Coerces explicit JSON null values on origin fields to safe string defaults."""
+    if "source" in known and known["source"] is None:
+        known["source"] = OLD_SOURCE
+    if "access" in known and known["access"] is None:
+        known["access"] = ""
+    if "via" in known and known["via"] is None:
+        known["via"] = ""
+    return known
+
+
 def label(source: str, access: str, via: str = "") -> str:
     """What the page shows beside an item: "BBC", "FT Edit", "FT · paywalled"."""
     if access == UNLOCKED:
@@ -42,7 +53,7 @@ class Also:
 
     @classmethod
     def from_dict(cls, d: dict | str) -> "Also":
-        return cls(url=d) if isinstance(d, str) else cls(**_known(cls, d))
+        return cls(url=d) if isinstance(d, str) else cls(**_origin_defaults(_known(cls, d)))
 
 
 @dataclass
@@ -81,7 +92,7 @@ class Line:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Line":
-        return cls(**_known(cls, d))
+        return cls(**_origin_defaults(_known(cls, d)))
 
 
 @dataclass
@@ -101,12 +112,17 @@ class Read:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Read":
-        return cls(**_known(cls, d))
+        return cls(**_origin_defaults(_known(cls, d)))
 
 
 def _story(d: dict) -> Story:
-    also = [Also.from_dict(a) for a in d.get("also", [])]
-    return Story(**{k: v for k, v in _known(Story, d).items() if k != "also"}, also=also)
+    known = _origin_defaults(_known(Story, d))
+    also = [Also.from_dict(a) for a in (known.pop("also", None) or [])]
+    if known.get("topics") is None:
+        known["topics"] = []
+    if known.get("place") is None:
+        known["place"] = ""
+    return Story(**known, also=also)
 
 
 def _origin(a: Article) -> dict:
@@ -132,11 +148,15 @@ class Brief:
     @classmethod
     def from_dict(cls, d: dict) -> "Brief":
         top = {k: v for k, v in _known(cls, d).items() if k not in {"stories", "lines", "reads"}}
+        if top.get("failures") is None:
+            top["failures"] = []
+        if top.get("writer") is None:
+            top["writer"] = ""
         return cls(
             **top,
-            stories=[_story(s) for s in d.get("stories", [])],
-            lines=[Line.from_dict(x) for x in d.get("lines", [])],
-            reads=[Read.from_dict(r) for r in d.get("reads", [])],
+            stories=[_story(s) for s in (d.get("stories") or [])],
+            lines=[Line.from_dict(x) for x in (d.get("lines") or [])],
+            reads=[Read.from_dict(r) for r in (d.get("reads") or [])],
         )
 
 
@@ -156,6 +176,10 @@ def from_model(data: dict, candidates: list[Article]) -> tuple[list[Story], list
     """
     if not isinstance(data, dict):
         raise ValueError("answer is not a JSON object")
+    for sec in ("stories", "lines", "reads"):
+        val = data.get(sec)
+        if val is not None and not isinstance(val, list):
+            raise ValueError(f"{sec} must be a list")
     by_id = {a.id: a for a in candidates}
     used: set[str] = set()
 
@@ -172,9 +196,11 @@ def from_model(data: dict, candidates: list[Article]) -> tuple[list[Story], list
     for s in data.get("stories") or []:
         if not isinstance(s, dict):
             continue
+        summary = text(s.get("summary"))
+        if not summary:
+            continue
         a = take(s.get("id"))
-        headline, summary = text(s.get("headline")) or (a.title if a else ""), text(s.get("summary"))
-        if not a or not summary:
+        if not a:
             continue
         raw_weight = s.get("weight", 2)
         if isinstance(raw_weight, bool):
@@ -198,6 +224,7 @@ def from_model(data: dict, candidates: list[Article]) -> tuple[list[Story], list
             if not open_:
                 continue
             others, a = [o for o in others if o is not open_], open_
+        headline = text(s.get("headline")) or a.title
         also = [Also(o.url, **_origin(o)) for o in others if o.readable]
         stories.append(Story(a.id, a.url, headline, summary, weight, topics[:3], text(s.get("place")), iso(a.published), also,
                              **_origin(a)))
@@ -212,9 +239,9 @@ def from_model(data: dict, candidates: list[Article]) -> tuple[list[Story], list
         if isinstance(x, dict) and text(x.get("text")) and (a := take(x.get("id"))) and a.readable
     ]
     reads = [
-        Read(a.id, a.url, a.title, text(x.get("note")), iso(a.published), **_origin(a))
+        Read(a.id, a.url, a.title, note, iso(a.published), **_origin(a))
         for x in data.get("reads") or []
-        if isinstance(x, dict) and (a := take(x.get("id"))) and a.readable
+        if isinstance(x, dict) and (note := text(x.get("note"))) and (a := take(x.get("id"))) and a.readable
     ][:prompt.MAX_READS]
     return stories, lines, reads
 
@@ -285,6 +312,10 @@ def problems(data: object, candidates: list[Article]) -> list[str]:
             for k in ("headline", "summary", "text", "note"):
                 if isinstance(item.get(k), str) and not item[k].strip():
                     out.append(f"{at}.{k} is empty")
+            if key == "lines" and isinstance(item.get("text"), str):
+                words = len(item["text"].split())
+                if words > 20:
+                    out.append(f"{at}.text has {words} words; at most 20")
             topics = item.get("topics")
             if key == "stories" and isinstance(topics, list):
                 if not 1 <= len(topics) <= 3:
@@ -295,9 +326,12 @@ def problems(data: object, candidates: list[Article]) -> list[str]:
                 for t in topics:
                     if not isinstance(t, str):
                         continue
-                    norm = " ".join(t.split()).lower()
-                    if not norm:
+                    parts = t.split()
+                    if not parts:
                         continue
+                    if len(parts) > 2:
+                        out.append(f"{at}.topics has {t!r} ({len(parts)} words); at most two words each")
+                    norm = " ".join(parts).lower()
                     if norm in seen_topics:
                         first = seen_topics[norm]
                         detail = f" (matches {first!r})" if first != t else ""
@@ -370,7 +404,12 @@ def without_model(candidates: list[Article]) -> list[Story]:
     ]
 
 
-def related(stories: list[Story]) -> list[list[int]]:
-    """For each story, the indexes of the other stories that share a topic with it."""
-    keys = [{t.lower() for t in s.topics} for s in stories]
-    return [[j for j in range(len(stories)) if j != i and keys[i] & keys[j]] for i in range(len(stories))]
+def related(stories: list[Story], limit: int = 5) -> list[list[int]]:
+    """For each story, the indexes of other stories sharing a topic, ranked by shared count then order."""
+    keys = [{" ".join(t.lower().split()) for t in s.topics if t and t.strip()} for s in stories]
+    out: list[list[int]] = []
+    for i in range(len(stories)):
+        matches = [(len(keys[i] & keys[j]), j) for j in range(len(stories)) if j != i and keys[i] & keys[j]]
+        matches.sort(key=lambda pair: (-pair[0], pair[1]))
+        out.append([j for _, j in matches[:limit]])
+    return out
