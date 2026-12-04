@@ -8,6 +8,7 @@ readable, and the outlet's other items as paywalled.
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 import http.client
 import io
@@ -18,12 +19,14 @@ import os
 import random
 import re
 import socket
+import ssl
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as xml_expat
 import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -50,13 +54,22 @@ def _version() -> str:
 
 USER_AGENT = f"news-brief/{_version()} (personal RSS reader)"
 MAX_FEED_BYTES = 5 * 1024 * 1024  # 5 MiB wire and decompressed cap for the 256m container
+TRANSFER_TIMEOUT = 30.0  # total monotonic deadline for reading a response body
 MAX_PER_HOST = 2
 FETCH_RETRIES = 2
 RETRY_BASE_DELAY = 0.5
 _TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504})
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598 / Tailscale
-_UUID = re.compile(r"/content/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
-_TAG = re.compile(r"<(?:![^>]*|\?[^>]*|/?[a-zA-Z][^>]*)>")
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # RFC 6052 well-known NAT64 prefix
+_UUID = re.compile(r"/content/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.IGNORECASE)
+_EU_TZ = {
+    "CET": "+0100",
+    "CEST": "+0200",
+    "BST": "+0100",
+    "WET": "+0000",
+    "WEST": "+0100",
+}
+_EU_TZ_RE = re.compile(r"\b(CET|CEST|BST|WET|WEST)\s*$", re.IGNORECASE)
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _DC = "{http://purl.org/dc/elements/1.1/}"
 
@@ -104,9 +117,54 @@ class Article:
                    d.get("source", "FT"), d.get("access", PAYWALLED), d.get("via", ""))
 
 
+class _HTMLStripper(HTMLParser):
+    """Strips HTML tags, comments, and script/style blocks without breaking on '>' in attributes."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_comment(self, data: str) -> None:
+        pass
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+def _strip_html(text: str) -> str:
+    parser = _HTMLStripper()
+    parser.feed(text)
+    parser.close()
+    return parser.text()
+
+
 def _clean(text: str | None) -> str:
-    # Strip tags, unescape (catching double-escaped markup like &amp;lt;p&amp;gt;), strip again, then normalise.
-    cleaned = _TAG.sub(" ", unescape(_TAG.sub(" ", text or "")))
+    if not text:
+        return ""
+    # Two passes handle double-escaped markup (e.g. &amp;lt;p&amp;gt;) as well as script/style/comments.
+    cleaned = _strip_html(_strip_html(text))
     return " ".join(unescape(cleaned).split())
 
 
@@ -137,23 +195,39 @@ def article_id(link: str) -> tuple[str, str]:
     parts = urlsplit(link.strip())
     host = (parts.hostname or "").lower()
     if (host == "ft.com" or host.endswith(".ft.com")) and (match := _UUID.search(parts.path)):
-        uid = match.group(1)
+        uid = match.group(1).lower()
         return uid, f"https://www.ft.com/content/{uid}"
     kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _is_tracking_param(k)]
     query = urlencode(kept, doseq=True)
-    clean = urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    scheme = parts.scheme.lower()
+    if host:
+        host_part = f"[{host}]" if ":" in host else host
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        auth = ""
+        if parts.username is not None:
+            auth = parts.username + (f":{parts.password}" if parts.password is not None else "") + "@"
+        netloc = f"{auth}{host_part}" + (f":{port}" if port is not None else "")
+    else:
+        netloc = parts.netloc
+    clean = urlunsplit((scheme, netloc, parts.path, query, ""))
     return clean, clean
 
 
 def _date(text: str) -> datetime | None:
     """RFC 822 (RSS) or ISO 8601 (Atom, Dublin Core), as UTC; None when it is neither."""
-    if not text:
+    raw = text.strip() if text else ""
+    if not raw:
         return None
+    rfc = _EU_TZ_RE.sub(lambda m: _EU_TZ[m.group(1).upper()], raw)
     try:
-        d = parsedate_to_datetime(text)
+        d = parsedate_to_datetime(rfc)
     except (TypeError, ValueError, IndexError):
+        iso_text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
         try:
-            d = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+            d = datetime.fromisoformat(iso_text)
         except ValueError:
             return None
     return d.astimezone(timezone.utc) if d.tzinfo else d.replace(tzinfo=timezone.utc)
@@ -166,9 +240,44 @@ def _atom_link(entry: ET.Element) -> str:
     return ""
 
 
+def _forbid_xml_dtd(*_args: object) -> None:
+    raise ValueError("XML DTD/entities are forbidden")
+
+
+def _safe_xml_fromstring(xml: bytes) -> ET.Element:
+    """Parses XML with expat while forbidding DOCTYPE/DTD and entity declarations."""
+    builder = ET.TreeBuilder()
+    expat = xml_expat.ParserCreate(namespace_separator="}")
+    expat.buffer_text = True
+
+    def _fixname(key: str) -> str:
+        if "}" in key:
+            uri, tag = key.rsplit("}", 1)
+            return f"{{{uri}}}{tag}"
+        return key
+
+    def _start(tag: str, attrs: dict[str, str]) -> None:
+        builder.start(_fixname(tag), {_fixname(k): v for k, v in attrs.items()})
+
+    def _end(tag: str) -> None:
+        builder.end(_fixname(tag))
+
+    expat.StartElementHandler = _start
+    expat.EndElementHandler = _end
+    expat.CharacterDataHandler = builder.data
+    expat.StartDoctypeDeclHandler = _forbid_xml_dtd
+    expat.EntityDeclHandler = _forbid_xml_dtd
+    expat.UnparsedEntityDeclHandler = _forbid_xml_dtd
+    try:
+        expat.Parse(xml, True)
+    except xml_expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+    return builder.close()
+
+
 def parse_feed(xml: bytes, section: str, source: str = "FT") -> list[Article]:
     """An RSS 2.0 or Atom feed's items. Ones without a valid link, headline or time are left out."""
-    root = ET.fromstring(xml)
+    root = _safe_xml_fromstring(xml)
     out: list[Article] = []
     rss = list(root.iter("item"))
     for item in rss or root.iter(_ATOM + "entry"):
@@ -198,16 +307,24 @@ def merge(articles: Iterable[Article]) -> list[Article]:
                     existing.sections.append(s)
             if len(a.standfirst) > len(existing.standfirst):
                 existing.standfirst = a.standfirst
+            if a.readable and not existing.readable:
+                existing.access = a.access
+                existing.via = a.via
+                existing.source = a.source
+                existing.url = a.url
         else:
             seen[a.id] = Article(a.id, a.url, a.title, a.standfirst, a.published, list(a.sections), a.source, a.access, a.via)
     return sorted(seen.values(), key=lambda a: a.published, reverse=True)
 
 
 def _is_blocked_ip(addr: str) -> bool:
-    """True for loopback, private (RFC 1918 / ULA), link-local, multicast, reserved, unspecified, or CGNAT IPs."""
+    """True for loopback, private (RFC 1918 / ULA), link-local, multicast, reserved, unspecified, CGNAT, or NAT64 IPs."""
     ip = ipaddress.ip_address(addr.split("%", 1)[0])
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64:
+            return True
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
     if (
         ip.is_private
         or ip.is_loopback
@@ -221,43 +338,121 @@ def _is_blocked_ip(addr: str) -> bool:
     return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT
 
 
-def _check_url(url: str) -> None:
-    """Validates scheme, host, and every DNS-resolved IP against SSRF targets."""
+def _check_url(url: str) -> tuple[str, ...]:
+    """Validates scheme, host, port, and every DNS-resolved IP against SSRF targets; returns validated IPs."""
     try:
         parts = urlsplit(url.strip())
     except ValueError as exc:
         raise SSRFError(f"invalid URL: {url!r}") from exc
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
         raise SSRFError(f"disallowed URL: {url!r}")
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise SSRFError(f"invalid port in URL: {url!r}") from exc
     host = parts.hostname
     try:
         ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
-        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise urllib.error.URLError(exc) from exc
         if not infos:
             raise SSRFError(f"no address resolved for {host!r}")
+        validated: list[str] = []
         for info in infos:
             addr = info[4][0]
             if _is_blocked_ip(addr):
                 raise SSRFError(f"blocked address {addr} for {host!r}")
+            clean_addr = addr.split("%", 1)[0]
+            if clean_addr not in validated:
+                validated.append(clean_addr)
+        return tuple(validated)
     else:
         if _is_blocked_ip(host):
             raise SSRFError(f"blocked address {host}")
+        return (host.split("%", 1)[0],)
+
+
+def _extract_ips(result: object) -> tuple[str, ...]:
+    if isinstance(result, (tuple, list)) and result and all(isinstance(x, str) for x in result):
+        return tuple(result)
+    return ()
+
+
+def _connect_pinned(
+    ips: tuple[str, ...],
+    port: int,
+    timeout: float | None,
+    source_address: tuple[str, int] | None,
+) -> socket.socket:
+    last_exc: OSError | None = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, blocksize=8192, *, pinned_ips: tuple[str, ...] = ()):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        if self._pinned_ips:
+            self.sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+            if self._tunnel_host:
+                self._tunnel()
+        else:
+            super().connect()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, context=None, blocksize=8192, pinned_ips: tuple[str, ...] = ()):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, context=context, blocksize=blocksize)
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        if self._pinned_ips:
+            self.sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+            if self._tunnel_host:
+                self._tunnel()
+            server_hostname = self._tunnel_host or self.host
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        else:
+            super().connect()
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        pinned = getattr(req, "_pinned_ips", ())
+        return self.do_open(_PinnedHTTPConnection, req, pinned_ips=pinned)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        pinned = getattr(req, "_pinned_ips", ())
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context, pinned_ips=pinned)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._checked_redirect: tuple[str, tuple[str, ...]] | None = None
 
     def http_error_302(self, req, fp, code, msg, headers):
         raw = headers.get("location") or headers.get("uri")
         if raw:
             target = urljoin(req.full_url, raw.strip())
             try:
-                _check_url(target)
+                ips = _extract_ips(_check_url(target))
+                self._checked_redirect = (target, ips)
             except BaseException:
                 fp.close()
                 raise
@@ -268,11 +463,17 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urljoin(req.full_url, newurl)
         try:
-            _check_url(target)
+            if self._checked_redirect and self._checked_redirect[0] == target:
+                ips = self._checked_redirect[1]
+            else:
+                ips = _extract_ips(_check_url(target))
         except BaseException:
             fp.close()
             raise
-        return super().redirect_request(req, fp, code, msg, headers, target)
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is not None:
+            new_req._pinned_ips = ips  # type: ignore[attr-defined]
+        return new_req
 
 
 def _inflate(data: bytes, wbits: int, max_bytes: int) -> bytes:
@@ -308,8 +509,8 @@ def _decompress(data: bytes, encoding: str, max_bytes: int = MAX_FEED_BYTES) -> 
     return out
 
 
-def _read_limited(resp, max_bytes: int = MAX_FEED_BYTES) -> bytes:
-    """Reads an HTTP response body up to max_bytes, failing fast if Content-Length exceeds it."""
+def _read_limited(resp, max_bytes: int = MAX_FEED_BYTES, timeout: float = TRANSFER_TIMEOUT) -> bytes:
+    """Reads an HTTP response body up to max_bytes within a monotonic transfer deadline."""
     cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
     if cl:
         try:
@@ -318,9 +519,14 @@ def _read_limited(resp, max_bytes: int = MAX_FEED_BYTES) -> bytes:
             length = None
         if length is not None and length > max_bytes:
             raise ValueError(f"feed exceeds {max_bytes} bytes (Content-Length: {length})")
+    deadline = time.monotonic() + timeout
     buf = bytearray()
     while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"feed transfer exceeded {timeout:.0f}s deadline")
         chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"feed transfer exceeded {timeout:.0f}s deadline")
         if not chunk:
             break
         buf.extend(chunk)
@@ -338,24 +544,32 @@ class FeedCache:
         self._entries: dict[str, dict[str, str]] = {}
         self._dirty = False
         if self.path is not None:
-            self._load()
+            self.load()
 
-    def _load(self) -> None:
-        assert self.path is not None
+    def load(self) -> None:
+        if self.path is None:
+            return
+        from . import store
+
+        lock_path = self.path.with_suffix(".lock")
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            with store.file_lock(lock_path):
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
         except (OSError, json.JSONDecodeError) as exc:
             log.warning("ignoring unreadable feed cache %s: %s", self.path, exc)
             return
         if isinstance(raw, dict):
-            for url, entry in raw.items():
-                if isinstance(url, str) and isinstance(entry, dict) and isinstance(entry.get("body_gz_b64"), str):
-                    self._entries[url] = {
-                        k: v for k, v in entry.items()
-                        if k in {"etag", "last_modified", "body_gz_b64"} and isinstance(v, str)
-                    }
+            with self._lock:
+                for url, entry in raw.items():
+                    if isinstance(url, str) and isinstance(entry, dict) and isinstance(entry.get("body_gz_b64"), str):
+                        self._entries[url] = {
+                            k: v for k, v in entry.items()
+                            if k in {"etag", "last_modified", "body_gz_b64"} and isinstance(v, str)
+                        }
+
+    _load = load
 
     def headers_for(self, url: str) -> dict[str, str]:
         with self._lock:
@@ -386,6 +600,10 @@ class FeedCache:
 
     def update(self, url: str, body: bytes | None, etag: str | None = None, last_modified: str | None = None) -> None:
         if not (etag or last_modified):
+            if body is not None:
+                with self._lock:
+                    if self._entries.pop(url, None) is not None:
+                        self._dirty = True
             return
         with self._lock:
             if body is not None:
@@ -403,35 +621,52 @@ class FeedCache:
             self._entries[url] = entry
             self._dirty = True
 
-    def save(self) -> None:
+    def prune(self, active_urls: Iterable[str]) -> None:
+        keep = set(active_urls)
+        with self._lock:
+            stale = [u for u in self._entries if u not in keep]
+            if stale:
+                for u in stale:
+                    del self._entries[u]
+                self._dirty = True
+
+    def save(self, active_urls: Iterable[str] | None = None) -> None:
         if self.path is None:
             return
+        if active_urls is not None:
+            self.prune(active_urls)
         with self._lock:
             if not self._dirty:
                 return
             payload = json.dumps(self._entries, ensure_ascii=False, indent=1)
             self._dirty = False
+        from . import store
+
+        lock_path = self.path.with_suffix(".lock")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(payload)
-                os.replace(tmp, self.path)
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
+            with store.file_lock(lock_path):
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(payload)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, self.path)
+                except BaseException:
+                    Path(tmp).unlink(missing_ok=True)
+                    raise
         except OSError as exc:
             log.warning("could not persist feed cache %s: %s", self.path, exc)
 
 
 def _is_transient(exc: Exception) -> bool:
-    if isinstance(exc, SSRFError):
+    if isinstance(exc, (SSRFError, ssl.SSLCertVerificationError)):
         return False
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in _TRANSIENT_HTTP
     if isinstance(exc, urllib.error.URLError):
-        return not isinstance(exc.reason, SSRFError)
+        return not isinstance(exc.reason, (SSRFError, ssl.SSLCertVerificationError))
     return isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, OSError))
 
 
@@ -442,25 +677,36 @@ def _download(
     cache: FeedCache | None = None,
     retries: int = FETCH_RETRIES,
     max_bytes: int = MAX_FEED_BYTES,
+    semaphore: threading.Semaphore | None = None,
 ) -> bytes:
     headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"}
     cached_body = cache.body_for(url, max_bytes=max_bytes) if cache is not None else None
     if cache is not None and cached_body is not None:
         headers.update(cache.headers_for(url))
 
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler(),
+        _SafeRedirectHandler(),
+    )
     req = urllib.request.Request(url, headers=headers)
 
     for attempt in range(retries + 1):
+        sem_cm = semaphore if semaphore is not None else contextlib.nullcontext()
         try:
-            _check_url(url)
-            with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - checked against SSRF above
-                raw = _read_limited(resp, max_bytes=max_bytes)
-                encoding = resp.headers.get("Content-Encoding", "") if resp.headers else ""
-                body = _decompress(raw, encoding, max_bytes=max_bytes) if encoding else raw
-                if cache is not None and resp.headers:
-                    cache.update(url, body, resp.headers.get("ETag"), resp.headers.get("Last-Modified"))
-                return body
+            ips = _extract_ips(_check_url(url))
+            req._pinned_ips = ips  # type: ignore[attr-defined]
+            with sem_cm:
+                with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - checked against SSRF above
+                    raw = _read_limited(resp, max_bytes=max_bytes)
+                    encoding = resp.headers.get("Content-Encoding", "") if resp.headers else ""
+                    body = _decompress(raw, encoding, max_bytes=max_bytes) if encoding else raw
+                    if cache is not None:
+                        etag = resp.headers.get("ETag") if resp.headers else None
+                        last_mod = resp.headers.get("Last-Modified") if resp.headers else None
+                        cache.update(url, body, etag, last_mod)
+                    return body
         except urllib.error.HTTPError as exc:
             if exc.code == 304 and cached_body is not None:
                 if cache is not None and exc.headers:
@@ -470,11 +716,11 @@ def _download(
                 except Exception:
                     pass
                 return cached_body
+            try:
+                exc.close()
+            except Exception:
+                pass
             if attempt < retries and _is_transient(exc):
-                try:
-                    exc.close()
-                except Exception:
-                    pass
                 delay = RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, RETRY_BASE_DELAY)
                 log.warning("feed %s returned %d; retrying in %.2fs (%d/%d)", url, exc.code, delay, attempt + 1, retries)
                 time.sleep(delay)
@@ -540,10 +786,18 @@ def fetch(
     def one(job: tuple[Source, str, str]) -> list[Article] | Exception:
         s, section, url = job
         try:
-            with get_sem(url):
-                xml = _download(url, cache=cache) if cache is not None else download(url)
+            if download is _download:
+                xml = _download(url, cache=cache, semaphore=get_sem(url))
+            else:
+                with get_sem(url):
+                    xml = download(url)
             return parse_feed(xml, section, s.name)
         except Exception as exc:  # one feed failing must not stop the others
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return exc
 
     submit_order = _interleave_jobs(jobs)
@@ -552,7 +806,7 @@ def fetch(
         results = [futures[idx].result() for idx in range(len(jobs))]
 
     if cache is not None:
-        cache.save()
+        cache.save(active_urls={url for _, _, url in jobs})
 
     articles: list[Article] = []
     errors: list[str] = []
@@ -563,6 +817,8 @@ def fetch(
             errors.append(f"{s.name} {section}: {got}")
             continue
         if s.unlocked and url == s.unlocked:
+            if not got:
+                log.warning("unlocked feed %s %s returned 0 items", s.name, section)
             unlocked |= {(s.name, a.id) for a in got}
         articles += got
     by_name = {s.name: s for s in sources}

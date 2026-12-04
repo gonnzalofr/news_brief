@@ -1,5 +1,8 @@
 import gzip
+import io
+import os
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -565,6 +568,229 @@ class DownloadAndSecurityTest(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_parse_feed_blocks_dtd_and_entity_expansion(self):
+        billion_laughs = b"""<?xml version="1.0"?>
+        <!DOCTYPE lolz [
+          <!ENTITY lol "lol">
+          <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+        ]>
+        <rss version="2.0"><channel><item><title>&lol2;</title>
+        <link>https://evil.example/1</link>
+        <pubDate>Sat, 21 Nov 2026 18:00:00 GMT</pubDate></item></channel></rss>"""
+        with self.assertRaises(ValueError) as ctx:
+            feeds.parse_feed(billion_laughs, "world", "Evil")
+        self.assertIn("DTD", str(ctx.exception))
+
+        src = Source("Evil", (("world", "https://evil.example/rss"),))
+        articles, errors = feeds.fetch([src], download=lambda _: billion_laughs)
+        self.assertEqual(articles, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("DTD", errors[0])
+
+    def test_check_url_returns_ips_blocks_nat64_and_invalid_ports(self):
+        pub_info = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0)),
+        ]
+        with mock.patch("brief.feeds.socket.getaddrinfo", return_value=pub_info):
+            ips = feeds._check_url("https://public.example/feed.xml")
+        self.assertEqual(ips, ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"))
+        self.assertEqual(feeds._check_url("http://93.184.216.34/feed.xml"), ("93.184.216.34",))
+
+        for bad in (
+            "http://[64:ff9b::127.0.0.1]/feed",
+            "http://[64:ff9b::10.0.0.1]/feed",
+            "http://public.example:99999/feed",
+            "http://public.example:notaport/feed",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(feeds.SSRFError):
+                    feeds._check_url(bad)
+
+    def test_download_pins_validated_ip_and_ignores_env_proxies(self):
+        seen_hosts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                seen_hosts.append(self.headers.get("Host"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(RSS)))
+                self.end_headers()
+                self.wfile.write(RSS)
+
+        httpd, base = _serve(Handler)
+        port = httpd.server_address[1]
+        try:
+            url = f"http://rebind.invalid:{port}/feed.xml"
+            with (
+                mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}),
+                mock.patch("brief.feeds._check_url", return_value=("127.0.0.1",)),
+            ):
+                body = feeds._download(url, retries=0)
+            self.assertEqual(body, RSS)
+            self.assertEqual(seen_hosts, [f"rebind.invalid:{port}"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Verify HTTPS pins TCP connect to resolved IP while keeping original hostname for TLS SNI.
+        fake_sock = mock.Mock()
+        fake_ctx = mock.Mock()
+        fake_ctx.wrap_socket.return_value = mock.Mock()
+        conn = feeds._PinnedHTTPSConnection("secure.example", 443, context=fake_ctx, pinned_ips=("93.184.216.34",))
+        with mock.patch("brief.feeds.socket.create_connection", return_value=fake_sock) as m_conn:
+            conn.connect()
+        m_conn.assert_called_once_with(("93.184.216.34", 443), conn.timeout, None)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="secure.example")
+
+    def test_feed_cache_evicts_on_validatorless_200_prunes_and_fsyncs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "feed-cache.json"
+            c = feeds.FeedCache(path)
+            c.update("https://a.example/rss", RSS, etag='"v1"', last_modified="Sat, 21 Nov 2026 18:00:00 GMT")
+            c.update("https://stale.example/rss", RSS, etag='"old"')
+            with mock.patch("brief.feeds.os.fsync") as m_fsync:
+                c.save()
+            self.assertEqual(m_fsync.call_count, 1)
+
+            # 200 OK with neither ETag nor Last-Modified evicts stale validators.
+            c.update("https://a.example/rss", RSS, None, None)
+            self.assertEqual(c.headers_for("https://a.example/rss"), {})
+            self.assertIsNone(c.body_for("https://a.example/rss"))
+
+            # Pruning removes inactive feed URLs on save.
+            c.update("https://keep.example/rss", RSS, etag='"k1"')
+            c.save(active_urls={"https://keep.example/rss"})
+
+            reloaded = feeds.FeedCache(path)
+            self.assertEqual(reloaded.headers_for("https://keep.example/rss"), {"If-None-Match": '"k1"'})
+            self.assertEqual(reloaded.headers_for("https://stale.example/rss"), {})
+            self.assertEqual(reloaded.headers_for("https://a.example/rss"), {})
+
+    def test_read_limited_enforces_monotonic_transfer_deadline(self):
+        ticks = iter([100.0, 100.5, 131.0])
+
+        class SlowResp:
+            headers = {}
+
+            def read(self, n=-1):
+                return b"x" * 16
+
+        with mock.patch("brief.feeds.time.monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaises(TimeoutError):
+                feeds._read_limited(SlowResp(), max_bytes=1024, timeout=30.0)
+
+    def test_semaphore_released_during_retry_backoff(self):
+        sem = threading.Semaphore(1)
+        acquired_during_sleep = []
+
+        def fake_sleep(_delay):
+            got = sem.acquire(blocking=False)
+            acquired_during_sleep.append(got)
+            if got:
+                sem.release()
+
+        attempts = 0
+
+        class FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self, n=-1):
+                if getattr(self, "_done", False):
+                    return b""
+                self._done = True
+                return RSS
+
+        def flaky_open(req, timeout=20):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, io.BytesIO(b""))
+            return FakeResp()
+
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = flaky_open
+        with (
+            mock.patch("brief.feeds._check_url", return_value=("93.184.216.34",)),
+            mock.patch("brief.feeds.urllib.request.build_opener", return_value=fake_opener),
+            mock.patch("brief.feeds.time.sleep", side_effect=fake_sleep),
+        ):
+            body = feeds._download("https://ft.example/rss", retries=1, semaphore=sem)
+        self.assertEqual(body, RSS)
+        self.assertEqual(acquired_during_sleep, [True])
+
+    def test_http_error_closed_and_ssl_cert_error_not_retried(self):
+        fp = mock.Mock()
+        err = urllib.error.HTTPError("https://x.example/rss", 404, "Not Found", {}, fp)
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = err
+        with (
+            mock.patch("brief.feeds._check_url", return_value=("93.184.216.34",)),
+            mock.patch("brief.feeds.urllib.request.build_opener", return_value=fake_opener),
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                feeds._download("https://x.example/rss", retries=1)
+        fp.close.assert_called()
+
+        ssl_err = ssl.SSLCertVerificationError(1, "cert verify failed")
+        self.assertFalse(feeds._is_transient(ssl_err))
+        self.assertFalse(feeds._is_transient(urllib.error.URLError(ssl_err)))
+        fake_opener.open.reset_mock()
+        fake_opener.open.side_effect = urllib.error.URLError(ssl_err)
+        with (
+            mock.patch("brief.feeds._check_url", return_value=("93.184.216.34",)),
+            mock.patch("brief.feeds.urllib.request.build_opener", return_value=fake_opener),
+            mock.patch("brief.feeds.time.sleep") as m_sleep,
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                feeds._download("https://x.example/rss", retries=2)
+        self.assertEqual(fake_opener.open.call_count, 1)
+        m_sleep.assert_not_called()
+
+    def test_date_parses_lowercase_z_and_european_tz_abbreviations(self):
+        self.assertEqual(feeds._date("2026-11-21T18:00:00z"), datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(feeds._date("Sat, 21 Nov 2026 18:00:00 CET"), datetime(2026, 11, 21, 17, 0, tzinfo=timezone.utc))
+        self.assertEqual(feeds._date("Sun, 21 Jun 2026 18:00:00 CEST"), datetime(2026, 6, 21, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual(feeds._date("Sun, 21 Jun 2026 18:00:00 BST"), datetime(2026, 6, 21, 17, 0, tzinfo=timezone.utc))
+        self.assertEqual(feeds._date("Sat, 21 Nov 2026 18:00:00 WET"), datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(feeds._date("Sun, 21 Jun 2026 18:00:00 WEST"), datetime(2026, 6, 21, 17, 0, tzinfo=timezone.utc))
+
+    def test_clean_strips_script_style_comments_and_attr_gt(self):
+        raw = "<style>body{color:red}</style><script>alert(1 < 2)</script><!-- secret --><a title='a > b'>Visible</a> text"
+        self.assertEqual(feeds._clean(raw), "Visible text")
+        self.assertEqual(feeds._clean("&lt;script&gt;evil()&lt;/script&gt;Safe"), "Safe")
+
+    def test_uuid_case_insensitive_host_norm_merge_readable_and_empty_unlocked_warning(self):
+        uid, url = feeds.article_id("HTTPS://WWW.FT.COM/content/11111111-AAAA-BBBB-CCCC-111111111111")
+        self.assertEqual(uid, "11111111-aaaa-bbbb-cccc-111111111111")
+        self.assertEqual(url, "https://www.ft.com/content/11111111-aaaa-bbbb-cccc-111111111111")
+
+        n_uid, n_url = feeds.article_id("HTTPS://News.Example:8443/Path/Case?id=1&utm_source=x")
+        self.assertEqual((n_uid, n_url), ("https://news.example:8443/Path/Case?id=1",) * 2)
+
+        t = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+        paywalled = feeds.Article("id-1", "https://pay.example/1", "Title", "Short", t, ["world"], "Pay", feeds.PAYWALLED)
+        readable = feeds.Article("id-1", "https://free.example/1", "Title", "Longer desc", t, ["top"], "Free", feeds.FREE)
+        (m1,) = feeds.merge([paywalled, readable])
+        self.assertTrue(m1.readable)
+        self.assertEqual((m1.access, m1.source, m1.url), (feeds.FREE, "Free", "https://free.example/1"))
+        (m2,) = feeds.merge([readable, paywalled])
+        self.assertTrue(m2.readable)
+
+        empty_rss = b'<?xml version="1.0"?><rss version="2.0"><channel><title>FT Edit</title></channel></rss>'
+        with self.assertLogs("brief.feeds", level="WARNING") as cm:
+            feeds.fetch([FT], download=lambda u: empty_rss if "ft-edit" in u else RSS)
+        self.assertTrue(any("0 items" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":
