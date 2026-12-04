@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import feeds, llm, notify, prompt
+from . import audio, feeds, llm, notify, prompt
 from .config import Config
 from .model import Brief, from_model, iso, without_model
 from .store import Store
@@ -155,6 +155,12 @@ def publish(
         before_push()
 
     pushed = _push(cfg, brief, send) if push else False
+
+    if cfg.tts_auto and cfg.tts_url and brief.stories:
+        try:
+            audio.generate_audio(brief, cfg)
+        except Exception:
+            log.exception("Automatic audio synthesis failed for %s", brief.date)
 
     if on_published is not None:
         try:

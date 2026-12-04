@@ -274,8 +274,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
 """
 
 # The tweaks bar: development only (BRIEF_TWEAKS=1). Each control writes one custom property.
-TWEAKS = """
-<style>
+TWEAKS_CSS = """
 .tw { position: fixed; z-index: 10; right: max(12px, env(safe-area-inset-right, 0px)); bottom: max(12px, env(safe-area-inset-bottom, 0px));
   width: min(340px, calc(100vw - 24px)); font: 13px/1.4 var(--font-ui); color: var(--ink); background: var(--bg);
   border: 1px solid var(--line); box-shadow: 0 6px 24px hsl(var(--accent-h) 20% 10% / 0.16); }
@@ -290,7 +289,9 @@ TWEAKS = """
 .tw button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); cursor: pointer; }
 .tw button:hover { border-color: var(--ink); }
 .tw textarea { width: 100%; height: 110px; font: 12px/1.4 ui-monospace, Menlo, monospace; color: var(--ink); background: var(--bg); border: 1px solid var(--line); }
-</style>
+"""
+
+TWEAKS = """
 <details class="tw" id="tw" open>
   <summary>Tweaks</summary>
   <div class="body">
@@ -457,10 +458,17 @@ def _save_btn(
     href = safe_url(url)
     if not href:
         return ""
+    from . import saved
+
+    try:
+        canon_url = saved.canonical_url(href)
+    except saved.ValidationError:
+        canon_url = href
+    canon_id = saved._normalise_id(item_id, canon_url)
     topics_json = json.dumps(list(topics), ensure_ascii=False)
     return (
         '<button type="button" class="save-btn" hidden data-save-btn'
-        f' data-id="{e(item_id)}" data-url="{e(href)}" data-headline="{e(headline)}"'
+        f' data-id="{e(canon_id)}" data-url="{e(canon_url)}" data-headline="{e(headline)}"'
         f' data-summary="{e(summary)}" data-source="{e(source)}" data-via="{e(via)}"'
         f' data-brief-date="{e(brief_date)}" data-kind="{e(kind)}" data-topics="{e(topics_json)}"'
         f' aria-pressed="false" aria-label="Save: {e(headline)}">'
@@ -877,7 +885,8 @@ def footer_nav(
 
 def _page(title: str, body: str, tweaks: bool, extra_css: str = "") -> str:
     fonts = f'<link rel="stylesheet" href="{FONTS_URL}">' + (f'<link rel="stylesheet" href="{TWEAK_FONTS_URL}">' if tweaks else "")
-    extra_style = f"\n<style>{extra_css}</style>" if extra_css else ""
+    css_parts = [part.strip() for part in (extra_css, TWEAKS_CSS if tweaks else "") if part and part.strip()]
+    extra_style = ("\n<style>\n" + "\n".join(css_parts) + "\n</style>") if css_parts else ""
     return (
         '<!doctype html>\n<html lang="en-GB">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'

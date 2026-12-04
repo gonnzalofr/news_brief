@@ -922,8 +922,8 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         # /saved must NOT inline bloated data-md attributes; Markdown comes from /api/saved*.md
         self.assertNotIn("data-md=", page)
         self.assertIn('data-copy-all-md data-md-url="/api/saved.md"', page)
-        self.assertIn(f'aria-label="Copy as Markdown: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
-        self.assertIn(f'aria-label="Archive: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
+        self.assertIn('aria-label="Copy as Markdown: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
+        self.assertIn('aria-label="Archive: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
         self.assertIn('aria-label="Restore: Archived long read"', page)
 
         # Verify Obsidian YAML frontmatter via /api/saved.md endpoint
@@ -1067,7 +1067,7 @@ class ObsidianExportAndCliTest(unittest.TestCase):
 
         # Updating saved list rewrites ONLY saved-reading-list.md, keeping brief note untouched
         self.saved_store.set_archived("story-1", True)
-        code3, out3, _ = self.run_cli("export", "--obsidian", str(self.vault_dir))
+        code3, _, _ = self.run_cli("export", "--obsidian", str(self.vault_dir))
         self.assertEqual(code3, 0)
         self.assertEqual(brief_note.stat().st_mtime_ns, sentinel_ns)
         self.assertNotEqual(saved_note.stat().st_mtime_ns, sentinel_ns)

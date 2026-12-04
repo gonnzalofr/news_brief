@@ -316,7 +316,7 @@ class StubTtsAndCliTest(unittest.TestCase):
 
         # Re-running with --force and wav format replaces the mp3 and measures exact WAV duration.
         self.response_body = _make_wav_bytes(seconds=4)
-        code3, out3, err3 = self.run_cli(env | {"TTS_FORMAT": "wav"}, "audio", "2026-11-22", "--force")
+        code3, _, err3 = self.run_cli(env | {"TTS_FORMAT": "wav"}, "audio", "2026-11-22", "--force")
         self.assertEqual(code3, 0, err3)
         self.assertEqual(len(self.requests), 2)
         self.assertFalse(mp3_path.exists())

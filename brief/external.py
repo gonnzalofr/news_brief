@@ -8,7 +8,6 @@ model-written brief: saved, recorded in state.json (so /readyz sees it), pushed.
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import re
@@ -137,31 +136,6 @@ def load_pending(store: Store) -> tuple[dict, list[Article]]:
     return meta, items
 
 
-def _clear_pending_if_matching(store: Store, expected_fetch_id: str) -> None:
-    """Clears pending.json only when on-disk fetch_id still matches expected_fetch_id."""
-    params = inspect.signature(store.clear_pending).parameters
-    if "fetch_id" in params:
-        store.clear_pending(fetch_id=expected_fetch_id)  # type: ignore[call-arg]
-        return
-    if "expected_fetch_id" in params:
-        store.clear_pending(expected_fetch_id=expected_fetch_id)  # type: ignore[call-arg]
-        return
-    with file_lock(store.root / ".pending.lock"):
-        try:
-            raw = json.loads(store.pending_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            store.pending_path.unlink(missing_ok=True)
-            return
-        if not isinstance(raw, dict):
-            store.pending_path.unlink(missing_ok=True)
-            return
-        disk_fid = raw.get("fetch_id") or (raw.get("brief") if isinstance(raw.get("brief"), dict) else {}).get("fetch_id") or ""
-        if not expected_fetch_id or disk_fid == expected_fetch_id:
-            store.pending_path.unlink(missing_ok=True)
-
-
 def check_fetch_id(meta: dict, fetch_id: str) -> None:
     """Rejects a stale ingest when another fetch has overwritten pending.json."""
     if not fetch_id:
@@ -226,7 +200,7 @@ def ingest(
         pushed = job.publish(
             cfg, store, brief, push, send or notify.send, meta.get("unlocked"),
             now=now,
-            before_push=lambda: _clear_pending_if_matching(store, pending_fid),
+            before_push=lambda: store.clear_pending(expected_fetch_id=pending_fid),
             on_published=on_published,
         )
         log.info("%s: %d stories by %s", brief.date, len(brief.stories), brief.writer or "no model")

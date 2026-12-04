@@ -255,7 +255,7 @@ class ExternalTest(unittest.TestCase):
             "items": out1["items"],
         }
         self.store.save_pending(newer_pending)
-        external._clear_pending_if_matching(self.store, out1["fetch_id"])
+        self.store.clear_pending(expected_fetch_id=out1["fetch_id"])
         self.assertTrue(self.store.pending_path.exists())
         self.assertEqual(self.store.load_pending()["fetch_id"], "newerfetch99")
 
