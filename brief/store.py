@@ -11,6 +11,7 @@ import tempfile
 import threading
 from bisect import bisect_left
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
@@ -26,7 +27,18 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+
+
+def valid_date(day: str) -> bool:
+    """True iff `day` is a strict YYYY-MM-DD string naming a real calendar date."""
+    if not isinstance(day, str) or not _DATE.match(day):
+        return False
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return False
+    return True
 
 _LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
@@ -58,16 +70,39 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _write(path: Path, text: str) -> None:
-    """Whole or not at all: a reader never sees half a file."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Durably write bytes to `path`: write to a sibling temp file, flush + fsync, then os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Durably write UTF-8 text to `path`: write to a sibling temp file, flush + fsync, then os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _write(path: Path, text: str) -> None:
+    """Whole or not at all: a reader never sees half a file."""
+    atomic_write_text(path, text)
 
 
 def load_brief_file(path: Path) -> Brief | None:
@@ -100,11 +135,11 @@ class Store:
         return self._index
 
     def save(self, brief: Brief) -> None:
-        if not _DATE.match(brief.date):
+        if not valid_date(brief.date):
             raise ValueError(f"invalid brief date: {brief.date!r}")
         path = self.briefs / f"{brief.date}.json"
         with file_lock(self.root / ".briefs.lock"):
-            _write(path, json.dumps(brief.to_dict(), ensure_ascii=False, indent=1))
+            atomic_write_text(path, json.dumps(brief.to_dict(), ensure_ascii=False, indent=1))
         try:
             self.index.upsert_brief(brief, path)
         except Exception as exc:
@@ -119,7 +154,7 @@ class Store:
                     name = entry.name
                     if name.endswith(".json") and len(name) == 15:
                         stem = name[:-5]
-                        if _DATE.match(stem):
+                        if valid_date(stem):
                             out.append(stem)
         except FileNotFoundError:
             return []
@@ -127,7 +162,7 @@ class Store:
         return out
 
     def load(self, day: str) -> Brief | None:
-        if not _DATE.match(day):
+        if not valid_date(day):
             return None
         return load_brief_file(self.briefs / f"{day}.json")
 
@@ -168,13 +203,42 @@ class Store:
                     out.append((d, brief.stories[0].headline if brief.stories else "Nothing new", len(brief.stories)))
             return out
 
-    def _read_state(self) -> dict:
+    def _read_state(self, *, strict_io: bool = False, quarantine: bool = False) -> dict:
         path = self.root / "state.json"
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
+        except UnicodeDecodeError as exc:
+            log.warning("Corrupt state file %s: %s", path, exc)
+            if quarantine:
+                self._quarantine(path)
+            return {}
+        except OSError as exc:
+            if strict_io:
+                raise
+            log.warning("Could not read state file %s: %s", path, exc)
+            return {}
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            log.warning("Corrupt state file %s: %s", path, exc)
+            if quarantine:
+                self._quarantine(path)
+            return {}
+        if not isinstance(data, dict):
+            log.warning("Corrupt state file %s: expected JSON object, got %s", path, type(data).__name__)
+            if quarantine:
+                self._quarantine(path)
+            return {}
+        return data
+
+    def _quarantine(self, path: Path) -> None:
+        backup = path.with_name(f"{path.name}.corrupt")
+        try:
+            os.replace(path, backup)
+        except OSError as exc:
+            log.warning("Could not quarantine corrupt %s: %s", path, exc)
 
     def state(self) -> dict:
         with file_lock(self.root / ".state.lock"):
@@ -182,8 +246,8 @@ class Store:
 
     def set_state(self, **values: object) -> None:
         with file_lock(self.root / ".state.lock"):
-            state = self._read_state() | values
-            _write(self.root / "state.json", json.dumps(state, ensure_ascii=False, indent=1))
+            state = self._read_state(strict_io=True, quarantine=True) | values
+            atomic_write_text(self.root / "state.json", json.dumps(state, ensure_ascii=False, indent=1))
 
     @property
     def pending_path(self) -> Path:
@@ -191,7 +255,7 @@ class Store:
 
     def save_pending(self, pending: dict) -> None:
         with file_lock(self.root / ".pending.lock"):
-            _write(self.pending_path, json.dumps(pending, ensure_ascii=False, indent=1))
+            atomic_write_text(self.pending_path, json.dumps(pending, ensure_ascii=False, indent=1))
 
     def load_pending(self) -> dict | None:
         with file_lock(self.root / ".pending.lock"):
@@ -204,6 +268,29 @@ class Store:
                 log.warning("Skipping corrupt %s: %s", self.pending_path, exc)
                 return None
 
-    def clear_pending(self) -> None:
+    def clear_pending(self, expected_fetch_id: str = "") -> None:
         with file_lock(self.root / ".pending.lock"):
+            if expected_fetch_id:
+                try:
+                    data = json.loads(self.pending_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    return
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    log.warning("Not clearing %s: could not verify fetch_id (%s)", self.pending_path, exc)
+                    return
+                if _pending_fetch_id(data) != expected_fetch_id:
+                    return
             self.pending_path.unlink(missing_ok=True)
+
+
+def _pending_fetch_id(data: object) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for container_key in ("meta", "brief"):
+        sub = data.get(container_key)
+        if isinstance(sub, dict):
+            fid = sub.get("fetch_id")
+            if isinstance(fid, str) and fid:
+                return fid
+    top = data.get("fetch_id")
+    return top if isinstance(top, str) else ""

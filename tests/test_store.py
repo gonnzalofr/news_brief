@@ -182,11 +182,96 @@ class StoreLockingAndResilienceTest(unittest.TestCase):
     def test_corrupt_state_and_pending_recover_cleanly(self):
         (self.store.root / "state.json").write_text("{bad", encoding="utf-8")
         self.store.pending_path.write_text("{bad", encoding="utf-8")
-        self.assertEqual(self.store.state(), {})
+        with self.assertLogs("brief.store", level="WARNING"):
+            self.assertEqual(self.store.state(), {})
         with self.assertLogs("brief.store", level="WARNING"):
             self.assertIsNone(self.store.load_pending())
-        self.store.set_state(last_writer="gemini")
+        with self.assertLogs("brief.store", level="WARNING"):
+            self.store.set_state(last_writer="gemini")
         self.assertEqual(self.store.state(), {"last_writer": "gemini"})
+        self.assertTrue((self.store.root / "state.json.corrupt").exists())
+
+    def test_date_validation_rejects_trailing_newline_and_impossible_calendar_dates(self):
+        self.assertTrue(store_mod.valid_date("2026-11-22"))
+        self.assertTrue(store_mod.valid_date("2024-02-29"))  # leap year
+        for bad in ("2026-11-22\n", "2026-02-30", "2025-02-29", "2026-13-01", "2026-00-10", "", "2026-1-1", "../2026-11-22"):
+            self.assertFalse(store_mod.valid_date(bad), msg=f"expected invalid: {bad!r}")
+        self.assertIsNone(store_mod._DATE.match("2026-11-22\n"))
+
+        with self.assertRaises(ValueError):
+            self.store.save(_brief("2026-02-30", [_story("s1", "Bad calendar date")]))
+        with self.assertRaises(ValueError):
+            self.store.save(_brief("2026-11-22\n", [_story("s1", "Trailing newline")]))
+
+        # Even if a bogus filename exists on disk, load() and dates() reject it.
+        (self.store.briefs / "2026-02-30.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(self.store.load("2026-02-30"))
+        self.assertIsNone(self.store.load("2026-11-22\n"))
+        self.assertNotIn("2026-02-30", self.store.dates())
+
+    def test_atomic_write_helpers_fsync_and_cleanup_on_error(self):
+        text_path = self.store.root / "hello.txt"
+        bytes_path = self.store.root / "hello.bin"
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        with mock.patch("brief.store.os.fsync", side_effect=spy_fsync):
+            store_mod.atomic_write_text(text_path, "café\n")
+            store_mod.atomic_write_bytes(bytes_path, b"\x00\x01\x02")
+
+        self.assertEqual(len(fsync_calls), 2)
+        self.assertEqual(text_path.read_text(encoding="utf-8"), "café\n")
+        self.assertEqual(bytes_path.read_bytes(), b"\x00\x01\x02")
+
+        # Failure during os.replace cleans up temp file and preserves original target.
+        with mock.patch("brief.store.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                store_mod.atomic_write_text(text_path, "new content")
+        self.assertEqual(text_path.read_text(encoding="utf-8"), "café\n")
+        self.assertEqual([p.name for p in self.store.root.iterdir() if p.name.startswith(".hello.txt.")], [])
+
+    def test_clear_pending_compare_and_delete_by_fetch_id(self):
+        self.store.save_pending({"version": 2, "fetch_id": "new-id", "brief": {"fetch_id": "new-id"}, "items": []})
+        # Stale fetch_id must NOT delete newer pending.json.
+        self.store.clear_pending(expected_fetch_id="old-id")
+        got = self.store.load_pending()
+        self.assertIsNotNone(got)
+        self.assertEqual(got["fetch_id"], "new-id")
+
+        # Matching fetch_id deletes pending.json.
+        self.store.clear_pending(expected_fetch_id="new-id")
+        self.assertIsNone(self.store.load_pending())
+
+        # Also works when fetch_id is only in meta.fetch_id.
+        self.store.save_pending({"version": 2, "meta": {"fetch_id": "meta-123"}, "items": []})
+        self.store.clear_pending(expected_fetch_id="wrong")
+        self.assertIsNotNone(self.store.load_pending())
+        self.store.clear_pending(expected_fetch_id="meta-123")
+        self.assertIsNone(self.store.load_pending())
+
+    def test_set_state_propagates_transient_oserror_without_clobbering(self):
+        self.store.set_state(last_writer="claude", count=3)
+        state_path = self.store.root / "state.json"
+        original = state_path.read_text(encoding="utf-8")
+
+        real_read_text = Path.read_text
+
+        def flaky_read(self_path: Path, *args, **kwargs):
+            if self_path == state_path:
+                raise PermissionError("transient EIO")
+            return real_read_text(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", flaky_read):
+            with self.assertRaises(PermissionError):
+                self.store.set_state(extra="should-not-clobber")
+
+        # Existing state.json must remain completely untouched.
+        self.assertEqual(state_path.read_text(encoding="utf-8"), original)
+        self.assertEqual(self.store.state(), {"last_writer": "claude", "count": 3})
 
 
 class BriefIndexTest(unittest.TestCase):
