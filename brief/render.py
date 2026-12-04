@@ -33,7 +33,7 @@ CSS = f"""
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   --scale: 1; --density: 1; --motion: 1; --weight-head: 500; --accent-h: 183;
   --bg: {THEME_LIGHT}; --surface: #f2ede4; --ink: #1c1a17; --ink-2: #413c35; --muted: #6a6258;
-  --visited: #524c44; --line: #ddd5c9; --empty: #bfb5a5;
+  --visited: #3f3a33; --line: #ddd5c9; --empty: #bfb5a5;
   --accent: hsl(var(--accent-h) 42% 32%); --flash: hsl(var(--accent-h) 34% 88%);
   --s-lead: calc(clamp(34px, 7.5vw, 54px) * var(--scale));
   --s-head: calc(clamp(21px, 4.2vw, 25px) * var(--scale));
@@ -666,8 +666,9 @@ SAVE_JS = """
     ta.style.left = "-9999px";
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand("copy");
+    const ok = document.execCommand("copy");
     ta.remove();
+    if (!ok) throw new Error("copy failed");
   };
 
   const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -714,30 +715,42 @@ SAVE_JS = """
   if (copyBtn) {
     if (bar) bar.hidden = false;
     copyBtn.hidden = false;
-    copyBtn.addEventListener("click", async () => {
-      const day = main.dataset.briefDate || "";
-      let md = "";
-      if (isHttp && day) {
-        try {
-          const res = await fetch("/api/brief/" + encodeURIComponent(day) + ".md", {
-            credentials: "same-origin",
-            headers: {Accept: "text/markdown, text/plain"},
-          });
-          if (res.ok) md = await res.text();
-        } catch (e) {}
-      }
-      if (!md) md = buildFallbackMd(day);
-      try {
-        await copyText(md);
+    const day = main.dataset.briefDate || "";
+    let prefetchedMd = "";
+    const fetchCanonicalMd = () => {
+      if (!isHttp || !day) return Promise.resolve("");
+      return fetch("/api/brief/" + encodeURIComponent(day) + ".md", {
+        credentials: "same-origin",
+        headers: {Accept: "text/markdown, text/plain"},
+      }).then(r => r.ok ? r.text() : "").then(t => {
+        if (t) prefetchedMd = t;
+        return t;
+      }).catch(() => "");
+    };
+    const prefetchPromise = isHttp && day ? fetchCanonicalMd() : null;
+    copyBtn.addEventListener("click", () => {
+      const done = () => {
         say("");
         const prev = copyBtn.dataset.origLabel || copyBtn.textContent;
         copyBtn.dataset.origLabel = prev;
         copyBtn.textContent = "Copied";
         copyBtn.dataset.copied = "true";
         window.setTimeout(() => { copyBtn.textContent = prev; delete copyBtn.dataset.copied; }, 1800);
-      } catch (e) {
-        say("Could not copy Markdown to clipboard.", true);
+      };
+      const fail = () => { say("Could not copy Markdown to clipboard.", true); };
+      if (prefetchedMd) {
+        copyText(prefetchedMd).then(done, fail);
+        return;
       }
+      if (isHttp && day && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem === "function") {
+        const mdBlobPromise = (prefetchPromise || fetchCanonicalMd())
+          .then(t => new Blob([t || buildFallbackMd(day)], {type: "text/plain"}));
+        navigator.clipboard.write([new ClipboardItem({"text/plain": mdBlobPromise})]).then(done, () => {
+          copyText(prefetchedMd || buildFallbackMd(day)).then(done, fail);
+        });
+        return;
+      }
+      copyText(buildFallbackMd(day)).then(done, fail);
     });
   }
 

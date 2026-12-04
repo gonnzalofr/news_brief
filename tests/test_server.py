@@ -608,6 +608,120 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         status, _, _, _ = self.request("GET", "//evil.example/path")
         self.assertEqual(status, 404)
 
+    def test_keep_alive_framing_on_get_head_and_mutation_errors(self):
+        # 1) GET with Transfer-Encoding: chunked -> 501 + security headers + Connection: close
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"GET /healthz HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"\r\n"
+                b"0\r\n\r\n"
+                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith("HTTP/1.1 501"), resp_text[:120])
+        self.assertIn("X-Content-Type-Options: nosniff", resp_text)
+        self.assertIn("Connection: close", resp_text)
+        self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
+
+        # 2) GET with non-zero Content-Length -> Connection: close (body not parsed as next request)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            body = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            sock.sendall(
+                f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith("HTTP/1.1 200"), resp_text[:120])
+        self.assertIn("Connection: close", resp_text)
+        self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
+
+        # 3) POST /api/saved/foo with body -> 405 + Allow + Connection: close (body not parsed as next request)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            smuggled = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            sock.sendall(
+                b"POST /api/saved/foo HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith("HTTP/1.1 405"), resp_text[:120])
+        self.assertIn("Allow:", resp_text)
+        self.assertIn("Connection: close", resp_text)
+        self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
+
+        # 4) DELETE /api/saved/missing with non-zero Content-Length -> Connection: close
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            smuggled = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            sock.sendall(
+                b"DELETE /api/saved/missing HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith("HTTP/1.1 404"), resp_text[:120])
+        self.assertIn("Connection: close", resp_text)
+        self.assertEqual(resp_text.count("HTTP/1.1 "), 1)
+
+    def test_request_base_url_strict_host_validation_and_origin_reconstruction(self):
+        # Configured URL always wins
+        self.assertEqual(server._request_base_url({"Host": "ignored.local"}, "https://brief.example"), "https://brief.example")
+        # Valid hosts reconstructed cleanly
+        self.assertEqual(server._request_base_url({"Host": "Brief.LAN:8080", "X-Forwarded-Proto": "https"}, ""), "https://brief.lan:8080")
+        self.assertEqual(server._request_base_url({"Host": "localhost"}, ""), "http://localhost")
+        self.assertEqual(server._request_base_url({"Host": "127.0.0.1:8000"}, ""), "http://127.0.0.1:8000")
+        self.assertEqual(server._request_base_url({"Host": "[::1]:8080", "X-Forwarded-Proto": "https"}, ""), "https://[::1]:8080")
+        self.assertEqual(server._request_base_url({"Host": "[2001:db8::1]"}, ""), "http://[2001:db8::1]")
+        # Malformed or adversarial Host headers return ""
+        for bad_host in (
+            "",
+            "   ",
+            "evil.example?q=1",
+            "evil.example#frag",
+            "evil.example:",
+            "evil.example:0",
+            "evil.example:99999",
+            "evil.example:abc",
+            'evil.example"<>',
+            "evil.example/path",
+            "user@evil.example",
+            "evil..example",
+            "-evil.example",
+            "bad_host.example",
+            "[not-ipv6]",
+            "[::1]:",
+            "evil.example\r\nX-Test: 1",
+        ):
+            self.assertEqual(server._request_base_url({"Host": bad_host}, ""), "", f"should reject {bad_host!r}")
+
     def test_accessibility_id_content_heading_hierarchy_head_css_nav_and_topic_separators(self):
         self._seed()
         for path in ("/", "/archive", "/search", "/search?q=Nvidia", "/topics", "/topic/energy", "/does-not-exist"):
@@ -645,7 +759,17 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         self.assertNotIn("outline: none", server._EXTRA_CSS)
         self.assertIn("@media print", server._EXTRA_CSS)
         self.assertIn(".search-form", server._EXTRA_CSS.split("@media print", 1)[1])
-        self.assertIn("--num-col: 68px", server._EXTRA_CSS)
+        # --num-col: 68px is unconditional (before any @media block) and .topics a gets 40px touch height
+        before_media = server._EXTRA_CSS.split("@media", 1)[0]
+        self.assertIn("--num-col: 68px", before_media)
+        self.assertIn(".topics a", server._EXTRA_CSS.split("(pointer: coarse)", 1)[1])
+
+        # Home and archive routes do not call weekly.with_footer_link redundantly
+        from brief import weekly as weekly_mod
+
+        with mock.patch.object(weekly_mod, "with_footer_link", side_effect=AssertionError("redundant with_footer_link")):
+            self.assertEqual(self.request("GET", "/")[0], 200)
+            self.assertEqual(self.request("GET", "/archive")[0], 200)
 
     def test_svg_csp_bounded_server_audio_etag_cache_and_markdown_api(self):
         self._seed()
@@ -689,6 +813,29 @@ class ServerRoutesAndHardeningTest(_ServerBase):
             s3, _, h3, _ = self.request("GET", "/audio/2026-11-21.mp3", headers={"Range": "bytes=0-7"})
             self.assertEqual(s3, 206)
             self.assertEqual(h3["ETag"], '"sidecaretag1234567890abcd"')
+
+        # Malformed sidecar etags (interior quotes, CRLF, or bool bytes) are rejected and re-hashed
+        for idx, (bad_day, bad_meta) in enumerate((
+            ("2026-11-18", {"bytes": 1, "etag": '"bad"quote"'}),
+            ("2026-11-19", {"bytes": 1, "etag": '"bad\r\nX-Inject: 1"'}),
+            ("2026-11-20", {"bytes": True, "etag": '"boolbytesetag"'}),
+        )):
+            (adir / f"{bad_day}.mp3").write_bytes(b"X")
+            (adir / f"{bad_day}.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+            with mock.patch.object(audio_mod, "stream_etag", return_value=f'"computed{idx}"') as spy:
+                st_b, _, hb, _ = self.request("GET", f"/audio/{bad_day}.mp3")
+                self.assertEqual(st_b, 200)
+                self.assertEqual(hb["ETag"], f'"computed{idx}"')
+                spy.assert_called_once()
+
+        # _method_not_allowed catches BrokenPipeError cleanly
+        handler_cls_m = server.make_handler(self.cfg, self.store)
+        hm = handler_cls_m.__new__(handler_cls_m)
+        hm.path = "/"
+        hm.close_connection = False
+        hm._send = mock.MagicMock(side_effect=BrokenPipeError("peer reset"))
+        hm._method_not_allowed()
+        self.assertTrue(hm.close_connection)
 
         # Truncated audio stream sets close_connection = True so keep-alive never desyncs
         handler_cls = server.make_handler(self.cfg, self.store)

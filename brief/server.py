@@ -8,6 +8,7 @@ import base64
 import gzip
 import hashlib
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'"
 
 _SCRIPT_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+_HOSTNAME_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?\Z")
 _COMPRESSIBLE = frozenset({"application/json", "application/atom+xml", "application/feed+json", "application/rss+xml", "image/svg+xml"})
 
 # The icon (tools/icons.py draws it): path -> file in brief/static, and its type.
@@ -53,6 +55,7 @@ STATIC = {
 
 # Supplementary rules for search, topic index and topic timelines, injected into <head> via render._page(extra_css=...).
 _EXTRA_CSS = """
+:root { --num-col: 68px; }
 .search-form { display: flex; gap: 10px; margin-bottom: calc(var(--section) * 0.65); }
 .search-form input[type="search"] {
   flex: 1; min-width: 0; font: 400 var(--s-body)/1.3 var(--font-body); color: var(--ink);
@@ -86,13 +89,12 @@ _EXTRA_CSS = """
 .topic-chips a { color: var(--accent); text-decoration: none; }
 .topic-chips a:hover { text-decoration: underline; }
 @media (max-width: 560px) {
-  :root { --num-col: 68px; }
   .topic-list li a { grid-template-columns: minmax(0, 1fr) auto; }
   .topic-list .tdate { grid-column: 1 / -1; }
 }
 @media (max-width: 560px), (pointer: coarse) {
   .search-form input[type="search"], .search-form button { min-height: 40px; }
-  .topic-chips a { display: inline-flex; align-items: center; min-height: 40px; }
+  .topic-chips a, .topics a { display: inline-flex; align-items: center; min-height: 40px; }
 }
 @media print {
   .search-form { display: none !important; }
@@ -344,25 +346,60 @@ def _format_brief_markdown(brief: Brief, tz: ZoneInfo, brief_url: str) -> str:
     return saved.format_obsidian_brief(brief, tz, brief_url)
 
 
+def _has_nonzero_content_length(headers: object) -> bool:
+    """Return True if Content-Length is present and non-zero or unparseable."""
+    raw = headers.get("Content-Length")  # type: ignore[attr-defined]
+    if raw is None or not str(raw).strip():
+        return False
+    try:
+        return int(str(raw).strip()) != 0
+    except ValueError:
+        return True
+
+
 def _request_base_url(headers: object, configured_url: str) -> str:
-    """Return configured base URL, or safely derive an absolute base URL from request Host/X-Forwarded-Proto."""
+    """Return configured base URL, or strictly validate Host/X-Forwarded-Proto and reconstruct origin."""
     if configured_url:
         return configured_url
     host = (headers.get("Host") or "").strip()  # type: ignore[attr-defined]
-    if not host or any(ch in host for ch in "/@\\ \t\r\n"):
+    if not host or host.endswith(":"):
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "/\\@?#\"<>'" for ch in host):
         return ""
     raw_proto = (headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()  # type: ignore[attr-defined]
     proto = raw_proto if raw_proto in {"http", "https"} else "http"
-    candidate = render.safe_url(f"{proto}://{host}")
-    if not candidate:
-        return ""
     try:
-        parts = urlsplit(candidate)
+        parts = urlsplit(f"{proto}://{host}")
+        port = parts.port
     except ValueError:
         return ""
     if parts.path or parts.query or parts.fragment or parts.username or parts.password:
         return ""
-    return candidate.rstrip("/")
+    if parts.netloc != host:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    hostname = (parts.hostname or "").lower()
+    if not hostname or len(hostname) > 253:
+        return ""
+    if ":" in hostname:
+        if not host.startswith("["):
+            return ""
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError:
+            return ""
+        host_fmt = f"[{hostname}]"
+    else:
+        if host.startswith("["):
+            return ""
+        try:
+            ipaddress.IPv4Address(hostname)
+        except ValueError:
+            if not _HOSTNAME_RE.match(hostname):
+                return ""
+        host_fmt = hostname
+    return f"{proto}://{host_fmt}" + (f":{port}" if port is not None else "")
 
 
 def _load_static_cache() -> dict[str, tuple[bytes, str, str, bytes | None]]:
@@ -408,6 +445,9 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     and len(cand) >= 3
                     and cand.startswith('"')
                     and cand.endswith('"')
+                    and '"' not in cand[1:-1]
+                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cand)
+                    and not isinstance(meta_bytes, bool)
                     and meta_bytes == st.st_size
                     and (meta_file is None or meta_file == file_path.name)
                 ):
@@ -486,11 +526,16 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             allow_etag = status == HTTPStatus.OK and cache != "no-store"
             tag = (etag or _etag(data)) if allow_etag else None
 
+            should_close = close_conn or self.close_connection
             if tag and _etag_matches(self.headers.get("If-None-Match"), tag):
                 self._sent = True
+                if should_close:
+                    self.close_connection = True
                 self.send_response(HTTPStatus.NOT_MODIFIED)
                 self.send_header("ETag", tag)
                 self.send_header("Cache-Control", cache)
+                if should_close:
+                    self.send_header("Connection", "close")
                 if compressible:
                     self.send_header("Vary", "Accept-Encoding")
                 if extra_headers:
@@ -507,13 +552,13 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 payload = data
 
             self._sent = True
-            if close_conn:
+            if should_close:
                 self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", cache)
-            if close_conn:
+            if should_close:
                 self.send_header("Connection", "close")
             if tag:
                 self.send_header("ETag", tag)
@@ -572,6 +617,8 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", cache)
                     self.send_header("Accept-Ranges", "bytes")
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
                     self._security_headers(ctype)
                     self.end_headers()
                     return
@@ -588,6 +635,8 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Content-Length", "0")
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", cache)
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
                     self._security_headers(ctype)
                     self.end_headers()
                     return
@@ -607,6 +656,8 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", str(length))
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", cache)
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 self._security_headers(ctype)
                 self.end_headers()
                 if self.command == "HEAD" or length == 0:
@@ -632,7 +683,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             audio_url = audio.audio_url_for(cfg.data_dir, day)
             self._send(
                 HTTPStatus.OK,
-                weekly.with_footer_link(render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks, audio_url=audio_url)),
+                render.brief_page(brief, cfg.tz, prev, nxt, cfg.tweaks, audio_url=audio_url),
             )
 
         def _recent_briefs(self, limit: int = syndication.DEFAULT_FEED_LIMIT) -> list[Brief]:
@@ -646,6 +697,17 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             return out
 
         def _dispatch(self) -> None:
+            if self.headers.get("Transfer-Encoding"):
+                self._send(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    json.dumps({"error": "transfer-encoding not supported"}),
+                    "application/json",
+                    cache="no-store",
+                    close_conn=True,
+                )
+                return
+            if _has_nonzero_content_length(self.headers):
+                self.close_connection = True
             if self.path.startswith("//"):
                 self._not_found()
                 return
@@ -764,11 +826,11 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 if dates:
                     self._brief(dates[-1], dates=dates)
                 else:
-                    self._send(HTTPStatus.OK, weekly.with_footer_link(render.archive_page([], cfg.tweaks)))
+                    self._send(HTTPStatus.OK, render.archive_page([], cfg.tweaks))
                 return
 
             if path == "/archive":
-                self._send(HTTPStatus.OK, weekly.with_footer_link(render.archive_page(store.archive_entries(), cfg.tweaks)))
+                self._send(HTTPStatus.OK, render.archive_page(store.archive_entries(), cfg.tweaks))
                 return
 
             if path == "/search":
@@ -834,14 +896,17 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 path = parsed.path.rstrip("/") or "/"
             except ValueError:
                 path = "/"
-            self._send(
-                HTTPStatus.METHOD_NOT_ALLOWED,
-                json.dumps({"error": "method not allowed"}),
-                "application/json",
-                cache="no-store",
-                close_conn=True,
-                extra_headers={"Allow": self._allow_for_path(path)},
-            )
+            try:
+                self._send(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    json.dumps({"error": "method not allowed"}),
+                    "application/json",
+                    cache="no-store",
+                    close_conn=True,
+                    extra_headers={"Allow": self._allow_for_path(path)},
+                )
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._method_not_allowed()
@@ -912,8 +977,14 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 status, body, ctype, cache, close_conn = resp
                 if close_conn:
                     self._drain_small_body()
+                must_close = (
+                    close_conn
+                    or status == HTTPStatus.METHOD_NOT_ALLOWED
+                    or status >= 400
+                    or (method == "DELETE" and _has_nonzero_content_length(self.headers))
+                )
                 extra = {"Allow": self._allow_for_path(path)} if status == HTTPStatus.METHOD_NOT_ALLOWED else None
-                self._send(status, body, ctype, cache=cache, close_conn=close_conn, extra_headers=extra)
+                self._send(status, body, ctype, cache=cache, close_conn=must_close, extra_headers=extra)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
             except Exception:

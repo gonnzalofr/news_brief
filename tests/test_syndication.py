@@ -124,6 +124,16 @@ class AtomAndJsonFeedTest(unittest.TestCase):
         self.assertEqual(single["page"], "https://brief.example/2026-11-22")
         self.assertEqual(single["lead"]["headline"], "EU & UK agree <grid> pact")
 
+    def test_short_date_reuses_render_short_date(self):
+        from unittest import mock
+        from brief import render
+
+        self.assertEqual(syndication._short_date("2026-11-01"), "1 Nov")
+        self.assertEqual(syndication._short_date("not-a-date"), "not-a-date")
+        with mock.patch.object(render, "short_date", return_value="MOCKED") as spy:
+            self.assertEqual(syndication._short_date("2026-11-01"), "MOCKED")
+            spy.assert_called_once()
+
     def test_neutralizes_javascript_data_and_malformed_ipv6_urls_in_feeds(self):
         malicious = _brief(
             "2026-11-22",

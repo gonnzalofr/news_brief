@@ -47,8 +47,7 @@ def _safe_base(base_url: str) -> str:
 
 def _short_date(day_str: str) -> str:
     try:
-        d = date.fromisoformat(day_str)
-        return f"{d.day} {d.strftime('%b')}"
+        return render.short_date(date.fromisoformat(day_str))
     except ValueError:
         return day_str
 

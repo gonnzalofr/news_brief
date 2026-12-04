@@ -334,6 +334,13 @@ class ReaderUxTest(unittest.TestCase):
         self.assertIn("/api/brief/", render.SAVE_JS)
         self.assertIn(".md", render.SAVE_JS)
         self.assertIn("Could not save", render.SAVE_JS)
+        # copyText verifies execCommand("copy") return value so failures never flash Copied
+        self.assertIn('document.execCommand("copy")', render.SAVE_JS)
+        self.assertIn("if (!ok) throw", render.SAVE_JS)
+        # Prefetches canonical Markdown and preserves synchronous user activation on click
+        self.assertIn("prefetchedMd", render.SAVE_JS)
+        self.assertIn("ClipboardItem", render.SAVE_JS)
+        self.assertNotIn('copyBtn.addEventListener("click", async', render.SAVE_JS)
         # Catch handler still unhides save buttons on transient GET /api/saved error
         catch_part = render.SAVE_JS.split("/api/saved?status=active", 1)[1].split("main.addEventListener", 1)[0]
         self.assertIn(".catch(", catch_part)
@@ -347,6 +354,8 @@ class ReaderUxTest(unittest.TestCase):
         self.assertIn("a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible", render.CSS)
         self.assertNotIn("--empty: #cfc6b8;", render.CSS)
         self.assertNotIn("--empty: #433e36;", render.CSS)
+        self.assertIn("--visited: #3f3a33;", render.CSS)
+        self.assertNotIn("--visited: #524c44;", render.CSS)
 
         single_digit_brief = _sample_brief(
             date="2026-11-02",
