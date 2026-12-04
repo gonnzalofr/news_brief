@@ -317,6 +317,13 @@ class WeeklyCalendarTest(unittest.TestCase):
         self.assertEqual(weekly.current_week(ZoneInfo("UTC"), now=instant), "2026-W47")
         self.assertEqual(weekly.current_week(TZ, now=instant), "2026-W48")
 
+    def test_naive_datetime_interpreted_in_target_timezone_not_system_local(self):
+        # Monday 00:15 naive should stay Monday (2026-W48) in ANY target timezone, never shifted by host TZ.
+        naive_monday = datetime(2026, 11, 23, 0, 15)
+        self.assertEqual(weekly.current_week(ZoneInfo("Pacific/Kiritimati"), now=naive_monday), "2026-W48")
+        self.assertEqual(weekly.current_week(ZoneInfo("Pacific/Honolulu"), now=naive_monday), "2026-W48")
+        self.assertEqual(weekly.current_week(ZoneInfo("UTC"), now=naive_monday), "2026-W48")
+
 
 class WeeklyCompileTest(unittest.TestCase):
     def setUp(self):
@@ -436,6 +443,45 @@ class WeeklyCompileTest(unittest.TestCase):
         assert ed is not None
         self.assertEqual(ed.days, ["2026-11-16", "2026-11-18", "2026-11-22"])
         self.assertIsNone(ed.narrative)
+
+    def test_compile_week_o7_probing_date_normalisation_and_merged_also_links(self):
+        _seed_multi_week(self.store)
+        # Drop a brief on Thursday 2026-11-19 whose internal date field is malformed, plus a duplicate story with extra readable/paywalled `also`.
+        bad_date_brief = _make_brief(
+            "not-a-valid-date",
+            stories=[
+                _story(
+                    "w47-grid-thu",
+                    "https://www.ft.com/content/11111111-1111-1111-1111-111111111111",
+                    "Grid pact follow-up",
+                    "Lower-weight duplicate.",
+                    weight=3,
+                    topics=["Energy"],
+                    place="Brussels",
+                    published="2026-11-19T05:00:00+00:00",
+                    source="FT",
+                    access="unlocked",
+                    via="FT Edit",
+                    also=[
+                        Also("https://www.dw.com/en/grid-pact/?utm_source=rss", "DW", "free"),  # dup of Monday's DW link
+                        Also("https://www.bbc.co.uk/news/grid-pact", "BBC", "free"),
+                        Also("https://www.ft.com/content/paid-only", "FT", "paywalled"),
+                    ],
+                )
+            ],
+        )
+        (self.store.briefs / "2026-11-19.json").write_text(json.dumps(bad_date_brief.to_dict()), encoding="utf-8")
+
+        # compile_week MUST probe only the 7 ISO dates via store.load(), never scanning store.dates().
+        with mock.patch.object(self.store, "dates", side_effect=AssertionError("must not scan full archive")):
+            ed = weekly.compile_week(self.store, "2026-W47")
+        self.assertIsNotNone(ed)
+        assert ed is not None
+        self.assertIn("2026-11-19", ed.days)
+
+        # Winning w47-grid-reprint (weight 5) merged unique readable `also` links from Monday (DW) and Thursday (BBC), skipping paywalled FT.
+        grid = next(s for s in ed.top_stories if s.id == "w47-grid-reprint")
+        self.assertEqual([a.source for a in grid.also], ["DW", "BBC"])
 
 
 class WeeklyExternalCliTest(unittest.TestCase):
@@ -600,6 +646,92 @@ class WeeklyExternalCliTest(unittest.TestCase):
         self.assertTrue(any("watching[0] is empty" in e for e in errs))
         self.assertTrue((Path(self.tmp.name) / "weekly-pending.json").exists())
         self.assertFalse((Path(self.tmp.name) / "weekly" / "2026-W47.json").exists())
+
+    def test_ingest_weekly_rejects_week_mismatch_without_misfiling(self):
+        _seed_multi_week(self.store)
+        code, out, _ = self.run_cli("fetch-weekly", "--week", "2026-W47")
+        self.assertEqual(code, 0)
+        fid = json.loads(out)["fetch_id"]
+
+        # Passing --week 2026-W46 when pending is 2026-W47 must fail cleanly (exit 2) without writing either week.
+        code, out_err, err = self.run_cli(
+            "ingest-weekly", "--week", "2026-W46", "--fetch-id", fid, stdin=json.dumps(self._valid_answer())
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("week mismatch", err.lower())
+        self.assertFalse(json.loads(out_err)["ok"])
+        self.assertFalse((Path(self.tmp.name) / "weekly" / "2026-W46.json").exists())
+        self.assertFalse((Path(self.tmp.name) / "weekly" / "2026-W47.json").exists())
+        self.assertTrue((Path(self.tmp.name) / "weekly-pending.json").exists())
+
+    def test_weekly_caps_compare_and_delete_fsync_and_naive_fetch_now(self):
+        _seed_multi_week(self.store)
+        naive_sun = datetime(2026, 11, 22, 9, 0)
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=spy_fsync):
+            fetched = weekly.fetch_weekly(self.cfg, self.store, week="2026-W47", now=naive_sun)
+        self.assertGreaterEqual(len(fsync_calls), 1)
+        self.assertTrue(fetched["week"]["fetched"].startswith("2026-11-22T09:00:00"))
+
+        # Compare-and-delete clear_pending_weekly preserves pending on wrong fetch_id.
+        weekly.clear_pending_weekly(self.store, expected_fetch_id="wrong-id")
+        self.assertTrue((Path(self.tmp.name) / "weekly-pending.json").exists())
+
+        # Oversized fields rejected by weekly_problems().
+        oversized = self._valid_answer()
+        oversized["headline"] = "H" * (weekly.MAX_HEADLINE_CHARS + 5)
+        oversized["paragraphs"] = ["P" * (weekly.MAX_PARAGRAPH_CHARS + 5)]
+        oversized["themes"][0]["heading"] = "T" * (weekly.MAX_THEME_HEADING_CHARS + 5)
+        oversized["watching"] = ["W" * (weekly.MAX_WATCHING_CHARS + 5)]
+        probs = weekly.weekly_problems(oversized, {"w47-cop", "w47-grid-reprint", "w47-markets", "w47-sec"})
+        self.assertTrue(any("headline" in p for p in probs))
+        self.assertTrue(any("paragraphs[0]" in p for p in probs))
+        self.assertTrue(any("themes[0].heading" in p for p in probs))
+        self.assertTrue(any("watching[0]" in p for p in probs))
+
+        # WeeklyNarrative.from_dict() enforces MAX_PARAGRAPHS / MAX_THEMES / MAX_WATCHING.
+        with self.assertRaises(ValueError):
+            weekly.WeeklyNarrative.from_dict({
+                "week": "2026-W47",
+                "headline": "Valid",
+                "standfirst": "Valid",
+                "paragraphs": ["p"] * (weekly.MAX_PARAGRAPHS + 1),
+                "themes": [],
+                "watching": [],
+            })
+        with self.assertRaises(ValueError):
+            weekly.WeeklyNarrative.from_dict({
+                "week": "2026-W47",
+                "headline": "Valid",
+                "standfirst": "Valid",
+                "paragraphs": ["p"],
+                "themes": [{"heading": "h", "summary": "s", "story_ids": []}] * (weekly.MAX_THEMES + 1),
+                "watching": [],
+            })
+        with self.assertRaises(ValueError):
+            weekly.WeeklyNarrative.from_dict({
+                "week": "2026-W47",
+                "headline": "Valid",
+                "standfirst": "Valid",
+                "paragraphs": ["p"],
+                "themes": [],
+                "watching": ["w"] * (weekly.MAX_WATCHING + 1),
+            })
+
+        # ingest_weekly enforces MAX_INGEST_BYTES cap.
+        huge = " " * (weekly.MAX_INGEST_BYTES + 10)
+        with self.assertRaises(weekly.InvalidWeekly):
+            weekly.ingest_weekly(self.cfg, self.store, huge, fetch_id=fetched["fetch_id"])
+
+        # Matching fetch_id clears pending cleanly.
+        weekly.clear_pending_weekly(self.store, expected_fetch_id=fetched["fetch_id"])
+        self.assertFalse((Path(self.tmp.name) / "weekly-pending.json").exists())
 
 
 class WeeklyRenderSecurityTest(unittest.TestCase):
