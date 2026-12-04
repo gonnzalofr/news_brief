@@ -792,6 +792,191 @@ class DownloadAndSecurityTest(unittest.TestCase):
             feeds.fetch([FT], download=lambda u: empty_rss if "ft-edit" in u else RSS)
         self.assertTrue(any("0 items" in msg for msg in cm.output))
 
+    def test_read_limited_cuts_off_real_slow_loris_tcp_server(self):
+        stop_srv = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve_trickle():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(2.0)
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n")
+                    for _ in range(40):
+                        if stop_srv.is_set():
+                            break
+                        try:
+                            conn.sendall(b"x")
+                        except OSError:
+                            break
+                        stop_srv.wait(0.15)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=serve_trickle, daemon=True)
+        t.start()
+        try:
+            import urllib.request
+
+            t0 = time.monotonic()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/slow", timeout=5.0) as resp:
+                with self.assertRaises(TimeoutError):
+                    feeds._read_limited(resp, max_bytes=10000, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+        finally:
+            stop_srv.set()
+            srv.close()
+            t.join(timeout=2.0)
+
+    def test_feed_cache_handles_invalid_utf8_and_keeps_dirty_on_save_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "feed-cache.json"
+            path.write_bytes(b"\xff\xfe\x00not-utf8")
+            with self.assertLogs("brief.feeds", level="WARNING"):
+                c = feeds.FeedCache(path)
+            self.assertEqual(c.headers_for("https://a.example/rss"), {})
+
+            c.update("https://a.example/rss", RSS, etag='"v1"')
+            with mock.patch("brief.feeds.os.replace", side_effect=OSError("disk full")):
+                with self.assertLogs("brief.feeds", level="WARNING"):
+                    c.save()
+            # _dirty must stay True after a failed save so the next save writes the data.
+            self.assertTrue(c._dirty)
+            c.save()
+            self.assertFalse(c._dirty)
+            self.assertEqual(feeds.FeedCache(path).headers_for("https://a.example/rss"), {"If-None-Match": '"v1"'})
+
+    def test_safe_xml_sets_external_entity_ref_handler(self):
+        real_create = feeds.xml_expat.ParserCreate
+        created = []
+
+        def spy_create(*args, **kwargs):
+            p = real_create(*args, **kwargs)
+            created.append(p)
+            return p
+
+        with mock.patch.object(feeds.xml_expat, "ParserCreate", side_effect=spy_create):
+            feeds.parse_feed(RSS, "world")
+        self.assertEqual(len(created), 1)
+        self.assertIs(created[0].ExternalEntityRefHandler, feeds._forbid_xml_dtd)
+
+    def test_connect_pinned_fails_over_across_multiple_ips(self):
+        fake_sock = mock.Mock()
+        tried = []
+
+        def fake_create(addr, timeout, source_address):
+            tried.append(addr)
+            if addr[0] == "203.0.113.1":
+                raise OSError("network unreachable")
+            return fake_sock
+
+        with mock.patch("brief.feeds.socket.create_connection", side_effect=fake_create):
+            got = feeds._connect_pinned(("203.0.113.1", "203.0.113.2"), 443, 5.0, None)
+        self.assertIs(got, fake_sock)
+        self.assertEqual(tried, [("203.0.113.1", 443), ("203.0.113.2", 443)])
+
+    def test_multi_hop_redirect_pins_each_hop_and_clears_redirect_cache(self):
+        hop2_hosts = []
+
+        class Hop2(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                hop2_hosts.append(self.headers.get("Host"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(RSS)))
+                self.end_headers()
+                self.wfile.write(RSS)
+
+        httpd2, _ = _serve(Hop2)
+        port2 = httpd2.server_address[1]
+
+        class Hop1(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://hop2.invalid:{port2}/final")
+                self.end_headers()
+
+        httpd1, _ = _serve(Hop1)
+        port1 = httpd1.server_address[1]
+        try:
+            checked = []
+
+            def fake_check(url):
+                checked.append(url)
+                return ("127.0.0.1",)
+
+            with mock.patch("brief.feeds._check_url", side_effect=fake_check):
+                body = feeds._download(f"http://hop1.invalid:{port1}/start", retries=0)
+            self.assertEqual(body, RSS)
+            self.assertEqual(hop2_hosts, [f"hop2.invalid:{port2}"])
+            self.assertEqual(checked, [f"http://hop1.invalid:{port1}/start", f"http://hop2.invalid:{port2}/final"])
+
+            # Verify _SafeRedirectHandler clears _checked_redirect after consuming it.
+            handler = feeds._SafeRedirectHandler()
+            req = mock.Mock(full_url="http://hop1.invalid/start", timeout=10)
+            req.get_method.return_value = "GET"
+            req.headers = {}
+            req.unredirected_hdrs = {}
+            req.origin_req_host = "hop1.invalid"
+            fp = mock.Mock()
+            with mock.patch("brief.feeds._check_url", return_value=("93.184.216.34",)):
+                handler._checked_redirect = ("http://hop2.invalid/final", ("93.184.216.34",))
+                handler.redirect_request(req, fp, 302, "Found", {}, "http://hop2.invalid/final")
+            self.assertIsNone(handler._checked_redirect)
+        finally:
+            httpd1.shutdown()
+            httpd1.server_close()
+            httpd2.shutdown()
+            httpd2.server_close()
+
+    def test_download_uses_fresh_request_object_on_each_retry(self):
+        seen_reqs = []
+
+        class FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self, n=-1):
+                if getattr(self, "_done", False):
+                    return b""
+                self._done = True
+                return RSS
+
+        def flaky_open(req, timeout=20):
+            seen_reqs.append(req)
+            if len(seen_reqs) == 1:
+                req.redirect_dict = {"http://stale.example/": 5}
+                raise ConnectionResetError("reset")
+            return FakeResp()
+
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = flaky_open
+        with (
+            mock.patch("brief.feeds._check_url", return_value=("93.184.216.34",)),
+            mock.patch("brief.feeds.urllib.request.build_opener", return_value=fake_opener),
+            mock.patch("brief.feeds.time.sleep"),
+        ):
+            self.assertEqual(feeds._download("https://ft.example/rss", retries=1), RSS)
+        self.assertEqual(len(seen_reqs), 2)
+        self.assertIsNot(seen_reqs[0], seen_reqs[1])
+        self.assertFalse(hasattr(seen_reqs[1], "redirect_dict"))
+
 
 if __name__ == "__main__":
     unittest.main()

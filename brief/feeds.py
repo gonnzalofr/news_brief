@@ -268,6 +268,7 @@ def _safe_xml_fromstring(xml: bytes) -> ET.Element:
     expat.StartDoctypeDeclHandler = _forbid_xml_dtd
     expat.EntityDeclHandler = _forbid_xml_dtd
     expat.UnparsedEntityDeclHandler = _forbid_xml_dtd
+    expat.ExternalEntityRefHandler = _forbid_xml_dtd
     try:
         expat.Parse(xml, True)
     except xml_expat.ExpatError as exc:
@@ -462,9 +463,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urljoin(req.full_url, newurl)
+        checked = self._checked_redirect
+        self._checked_redirect = None
         try:
-            if self._checked_redirect and self._checked_redirect[0] == target:
-                ips = self._checked_redirect[1]
+            if checked and checked[0] == target:
+                ips = checked[1]
             else:
                 ips = _extract_ips(_check_url(target))
         except BaseException:
@@ -520,11 +523,19 @@ def _read_limited(resp, max_bytes: int = MAX_FEED_BYTES, timeout: float = TRANSF
         if length is not None and length > max_bytes:
             raise ValueError(f"feed exceeds {max_bytes} bytes (Content-Length: {length})")
     deadline = time.monotonic() + timeout
+    read_fn = getattr(resp, "read1", resp.read)
     buf = bytearray()
     while True:
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError(f"feed transfer exceeded {timeout:.0f}s deadline")
-        chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+        try:
+            sock = resp.fp.raw._sock
+            if sock is not None:
+                sock.settimeout(max(0.1, remaining))
+        except (AttributeError, OSError):
+            pass
+        chunk = read_fn(min(65536, max_bytes + 1 - len(buf)))
         if time.monotonic() > deadline:
             raise TimeoutError(f"feed transfer exceeded {timeout:.0f}s deadline")
         if not chunk:
@@ -543,6 +554,7 @@ class FeedCache:
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, str]] = {}
         self._dirty = False
+        self._version = 0
         if self.path is not None:
             self.load()
 
@@ -557,7 +569,7 @@ class FeedCache:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             log.warning("ignoring unreadable feed cache %s: %s", self.path, exc)
             return
         if isinstance(raw, dict):
@@ -604,6 +616,7 @@ class FeedCache:
                 with self._lock:
                     if self._entries.pop(url, None) is not None:
                         self._dirty = True
+                        self._version += 1
             return
         with self._lock:
             if body is not None:
@@ -620,6 +633,7 @@ class FeedCache:
                 entry["last_modified"] = last_modified
             self._entries[url] = entry
             self._dirty = True
+            self._version += 1
 
     def prune(self, active_urls: Iterable[str]) -> None:
         keep = set(active_urls)
@@ -629,6 +643,7 @@ class FeedCache:
                 for u in stale:
                     del self._entries[u]
                 self._dirty = True
+                self._version += 1
 
     def save(self, active_urls: Iterable[str] | None = None) -> None:
         if self.path is None:
@@ -638,13 +653,16 @@ class FeedCache:
         with self._lock:
             if not self._dirty:
                 return
-            payload = json.dumps(self._entries, ensure_ascii=False, indent=1)
-            self._dirty = False
         from . import store
 
         lock_path = self.path.with_suffix(".lock")
         try:
             with store.file_lock(lock_path):
+                with self._lock:
+                    if not self._dirty:
+                        return
+                    ver = self._version
+                    payload = json.dumps(self._entries, ensure_ascii=False, indent=1)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
                 try:
@@ -656,6 +674,9 @@ class FeedCache:
                 except BaseException:
                     Path(tmp).unlink(missing_ok=True)
                     raise
+                with self._lock:
+                    if self._version == ver:
+                        self._dirty = False
         except OSError as exc:
             log.warning("could not persist feed cache %s: %s", self.path, exc)
 
@@ -690,9 +711,9 @@ def _download(
         _PinnedHTTPSHandler(),
         _SafeRedirectHandler(),
     )
-    req = urllib.request.Request(url, headers=headers)
 
     for attempt in range(retries + 1):
+        req = urllib.request.Request(url, headers=dict(headers))
         sem_cm = semaphore if semaphore is not None else contextlib.nullcontext()
         try:
             ips = _extract_ips(_check_url(url))
