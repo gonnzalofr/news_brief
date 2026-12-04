@@ -6,6 +6,7 @@ import inspect
 import logging
 from datetime import datetime, timedelta
 from typing import Callable
+from urllib.parse import urlsplit
 
 from . import feeds, llm, notify, prompt
 from .config import Config
@@ -20,14 +21,29 @@ class NoFeeds(RuntimeError):
 
 
 def _cfg_secrets(cfg: Config) -> tuple[str, ...]:
-    return (
+    out: list[str] = [
         cfg.anthropic_key,
         cfg.gemini_key,
         cfg.openai_key,
         cfg.ntfy_token,
         cfg.tts_api_key,
-        cfg.ntfy_url,
-    )
+    ]
+    if cfg.ntfy_url:
+        out.append(cfg.ntfy_url)
+        stripped = cfg.ntfy_url.rstrip("/")
+        if stripped != cfg.ntfy_url:
+            out.append(stripped)
+        try:
+            path = urlsplit(cfg.ntfy_url).path.rstrip("/")
+        except ValueError:
+            path = ""
+        if path:
+            topic = path.rsplit("/", 1)[-1]
+            if topic:
+                out.append(f"/{topic}")
+                if len(topic) >= 4:
+                    out.append(topic)
+    return tuple(s for s in out if s)
 
 
 def _accepts_cache_path(fn: Callable) -> bool:
@@ -45,9 +61,8 @@ def _unlocked_feed_errored(cfg: Config, failures: list[str]) -> bool:
     for s in cfg.sources:
         if not s.unlocked or not s.unlocked_label:
             continue
-        needle = f"{s.name} {s.unlocked_label}:".lower()
-        label_low = s.unlocked_label.lower()
-        if any(needle in line or label_low in line for line in feed_lines):
+        prefix = f"feed {s.name} {s.unlocked_label}:".lower()
+        if any(line.startswith(prefix) for line in feed_lines):
             return True
     return False
 
@@ -78,7 +93,8 @@ def collect(
     else:
         articles, feed_errors = fetch_fn(cfg.sources)
     if not articles:
-        msg = llm.scrub_secrets("Every feed failed: " + "; ".join(feed_errors)[:500], _cfg_secrets(cfg))
+        scrubbed_errors = llm.scrub_secrets("; ".join(feed_errors), _cfg_secrets(cfg))
+        msg = "Every feed failed: " + scrubbed_errors[:500]
         store.set_state(last_error=msg)
         if push:
             send(cfg.ntfy_url, cfg.ntfy_token, "Morning brief failed", msg, priority=4, tags=["warning"])

@@ -67,15 +67,32 @@ class ScrubSecretsTest(unittest.TestCase):
     def test_scrub_secrets_redacts_keys_and_query_params(self):
         text = (
             "HTTP 401 for key sk-ant-secret-123 at "
-            "https://api.example/v1?key=AIzaSecret99&api_key=oa_tok&token=ntfy_tk&foo=bar"
+            "https://api.example/v1?key=AIzaSecret99&api_key=oa_tok&token=ntfy_tk&auth=bearer99&foo=bar"
         )
         scrubbed = llm.scrub_secrets(text, ["sk-ant-secret-123", "", "   "])
         self.assertNotIn("sk-ant-secret-123", scrubbed)
         self.assertNotIn("AIzaSecret99", scrubbed)
         self.assertNotIn("oa_tok", scrubbed)
         self.assertNotIn("ntfy_tk", scrubbed)
+        self.assertNotIn("bearer99", scrubbed)
         self.assertIn("foo=bar", scrubbed)
         self.assertIn("[REDACTED]", scrubbed)
+
+    def test_scrub_secrets_handles_url_encoded_variants_and_short_guard(self):
+        secret = "tok+a/b=c"
+        text = "raw tok+a/b=c quoted tok%2Ba%2Fb%3Dc plus tok%2Ba%2Fb%3Dc ValueError /ok"
+        scrubbed = llm.scrub_secrets(text, [secret, "Err", "/ok"])
+        self.assertNotIn("tok+a/b=c", scrubbed)
+        self.assertNotIn("tok%2Ba%2Fb%3Dc", scrubbed)
+        # Bare <4-char secret "Err" must not mangle "ValueError", while path segment "/ok" IS scrubbed.
+        self.assertIn("ValueError", scrubbed)
+        self.assertNotIn("/ok", scrubbed)
+
+    def test_parse_rejects_non_string_input(self):
+        for bad in (None, 123, ["a"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(llm.ProviderError):
+                    llm._parse(bad, "Test")
 
     def test_write_scrubs_provider_keys_and_urls_from_failures_and_logs(self):
         secret = "sk-very-secret-key-98765"

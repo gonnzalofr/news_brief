@@ -84,7 +84,7 @@ class ConfigHardeningTest(unittest.TestCase):
 
     def test_ntfy_token_validation_and_no_secret_echo(self):
         self.assertEqual(self._load(NTFY_TOKEN="tk_valid_123").ntfy_token, "tk_valid_123")
-        for bad in ("secret\r\nInjected: 1", "secret\n", "secret\x00", "secret\x7f", "secret-café"):
+        for bad in ("secret\r\nInjected: 1", "secret\n", "secret\x00", "secret\x7f", "secret-café", "secret with space"):
             with self.subTest(bad=bad):
                 with self.assertRaises(config.ConfigError) as ctx:
                     self._load(NTFY_TOKEN=bad)

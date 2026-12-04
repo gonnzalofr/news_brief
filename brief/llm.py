@@ -12,20 +12,38 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Protocol
+from urllib.parse import quote, quote_plus
 
 from .config import Config
 
 log = logging.getLogger(__name__)
 
 TIMEOUT = 180.0  # seconds; bounded so worst-case failover across three providers never stalls
-_QUERY_SECRET_RE = re.compile(r"([?&](?:api_key|key|token)=)[^&#\s\"'<>]+", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"([?&](?:api_key|key|token|auth)=)[^&#\s\"'<>]+", re.IGNORECASE)
+
+
+def _is_structured_secret(secret: str) -> bool:
+    low = secret.lower()
+    return low.startswith(("http://", "https://", "/"))
 
 
 def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    """Redacts configured keys/tokens and sensitive URL query params from log/failure text."""
+    """Redacts configured keys/tokens (plus URL-encoded variants) and sensitive URL query params."""
     out = text
-    cleaned = sorted({s.strip() for s in secrets if isinstance(s, str) and s.strip()}, key=len, reverse=True)
-    for secret in cleaned:
+    needles: set[str] = set()
+    for raw in secrets:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        if not s:
+            continue
+        if not _is_structured_secret(s) and len(s) < 4:
+            continue
+        needles.add(s)
+        for encoded in (quote(s, safe=""), quote_plus(s)):
+            if encoded and encoded != s:
+                needles.add(encoded)
+    for secret in sorted(needles, key=len, reverse=True):
         out = out.replace(secret, "[REDACTED]")
     return _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
 
@@ -45,7 +63,9 @@ class Provider(Protocol):
         ...
 
 
-def _parse(text: str, who: str) -> dict:
+def _parse(text: object, who: str) -> dict:
+    if not isinstance(text, str):
+        raise ProviderError(f"{who} answered with invalid JSON: expected string, got {type(text).__name__}")
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:

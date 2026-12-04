@@ -161,6 +161,8 @@ def load(env: dict[str, str] | None = None) -> Config:
     if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in raw_ntfy_token):
         raise ConfigError("NTFY_TOKEN must contain only printable ASCII characters without control characters")
     ntfy_token = raw_ntfy_token.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in ntfy_token):
+        raise ConfigError("NTFY_TOKEN must not contain whitespace or control characters")
 
     raw_brief_url = env.get("BRIEF_URL") or ""
     if raw_brief_url and _has_ctrl(raw_brief_url):

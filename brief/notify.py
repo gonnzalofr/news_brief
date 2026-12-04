@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
+from . import llm
+
 log = logging.getLogger(__name__)
 
 SEND_RETRIES = 3
@@ -36,15 +38,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _valid_token(token: str) -> bool:
-    return not any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in token)
+    return not any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in token)
 
 
 def _scrub(text: str, *, token: str = "", url: str = "", topic: str = "") -> str:
-    out = text
-    secrets = [s for s in (url, token, f"/{topic}" if topic else "", topic) if s]
-    for secret in sorted(set(secrets), key=len, reverse=True):
-        out = out.replace(secret, "[REDACTED]")
-    return out
+    secrets = [s for s in (url, url.rstrip("/") if url else "", token, f"/{topic}" if topic else "", topic) if s]
+    return llm.scrub_secrets(text, secrets)
 
 
 def _retry_after(headers) -> float | None:

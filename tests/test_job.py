@@ -199,6 +199,36 @@ class JobTest(unittest.TestCase):
             pushed2 = job.publish(self.cfg, self.store, b, push=True, send=self.send, on_published=broken)
         self.assertTrue(pushed2)
 
+    def test_collect_scrubs_secrets_before_truncating_feed_errors(self):
+        secret = "sk-straddle-secret-999999999"
+        secret_cfg = cfg(
+            self.tmp.name,
+            ANTHROPIC_API_KEY=secret,
+            NTFY_URL="https://ntfy.example/my-hidden-topic/",
+        )
+        # Put secret right across index 500 so truncating before scrubbing would leak "sk-st".
+        padded_error = ("a" * 495) + secret + " and /my-hidden-topic"
+        with self.assertRaises(job.NoFeeds) as ctx:
+            job.collect(secret_cfg, self.store, NOW, push=False, fetch=lambda _: ([], [padded_error]), send=self.send)
+        self.assertNotIn("sk-st", str(ctx.exception))
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertNotIn("my-hidden-topic", self.store.state().get("last_error", ""))
+
+    def test_cfg_secrets_scrubs_bare_ntfy_topic_and_unlocked_error_requires_prefix(self):
+        secret_cfg = cfg(self.tmp.name, NTFY_URL="https://ntfy.example/sub/secret-topic-42/")
+        b = job.run(
+            secret_cfg, self.store, now=NOW,
+            fetch=lambda _: (list(ARTICLES), ["world: mentioned secret-topic-42 and /secret-topic-42"]),
+            chain=[Fake("Claude", ANSWER)], send=self.send,
+        )
+        joined = "\n".join(b.failures)
+        self.assertNotIn("secret-topic-42", joined)
+
+        # An unrelated feed error mentioning "FT Edit" in its message must NOT look like an unlocked feed error.
+        self.store.set_state(unlocked_seen=["old-pick"])
+        self.run_job([Fake("Claude", ANSWER)], errors=["BBC world: mentions FT Edit in error"])
+        self.assertEqual(self.store.state()["unlocked_seen"], [])
+
 
 class SchedulerTest(unittest.TestCase):
     def test_next_run_is_today_before_the_time_and_tomorrow_after(self):

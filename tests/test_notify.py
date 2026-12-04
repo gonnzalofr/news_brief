@@ -141,12 +141,25 @@ class NotifyTest(unittest.TestCase):
             mock.patch("brief.notify.urllib.request.build_opener") as m_opener,
             self.assertLogs("brief.notify", level="WARNING") as cm,
         ):
-            for bad_tok in ("tok\r\nX-Evil: 1", "tok\n", "tok\x00", "tok-café"):
+            for bad_tok in ("tok\r\nX-Evil: 1", "tok\n", "tok\x00", "tok-café", "tok with space"):
                 self.assertFalse(notify.send("https://ntfy.example/secret-topic", bad_tok, "Brief", "Body"))
         m_opener.assert_not_called()
         for line in cm.output:
             self.assertNotIn("tok", line)
             self.assertNotIn("secret-topic", line)
+
+        # Query params and URL-encoded tokens are also scrubbed via shared llm.scrub_secrets.
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = urllib.error.URLError("failed https://ntfy.example/ok?auth=secret99&token=tk%2B1")
+        with (
+            mock.patch("brief.notify.urllib.request.build_opener", return_value=fake_opener),
+            self.assertLogs("brief.notify", level="WARNING") as cm_q,
+        ):
+            self.assertFalse(notify.send("https://ntfy.example/ok", "tk+1", "Brief", "Body", retries=0))
+        for line in cm_q.output:
+            self.assertNotIn("secret99", line)
+            self.assertNotIn("tk%2B1", line)
+            self.assertNotIn("/ok", line)
 
         # Non-retryable invalid header/URL errors are not retried and secrets are scrubbed from warnings.
         for exc in (
