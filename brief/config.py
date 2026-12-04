@@ -53,10 +53,17 @@ class Config:
     tts_url: str = ""
     tts_voice: str = "alloy"
     tts_format: str = "mp3"
+    tts_api_key: str = ""
+    tts_model: str = "tts-1"
+    tts_auto: bool = False
 
 
 class ConfigError(ValueError):
     pass
+
+
+def _has_ctrl(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 def _time(value: str) -> time:
@@ -67,11 +74,18 @@ def _time(value: str) -> time:
         raise ConfigError(f"BRIEF_TIME must be HH:MM, got {value!r}") from exc
 
 
+def _urlsplit_safe(url: str, msg: str):
+    try:
+        return urlsplit(url)
+    except ValueError as exc:
+        raise ConfigError(msg) from exc
+
+
 def _https(url: object, where: str) -> str:
     if not isinstance(url, str):
         raise ConfigError(f"{where} must be a feed URL, got {url!r}")
     cleaned = url.strip()
-    parts = urlsplit(cleaned)
+    parts = _urlsplit_safe(cleaned, f"{where} must be a feed URL, got {url!r}")
     if parts.scheme.lower() not in {"https", "http"} or not parts.netloc or not parts.hostname:
         raise ConfigError(f"{where} must be a feed URL, got {url!r}")
     return cleaned
@@ -83,9 +97,16 @@ def load_sources(path: Path) -> tuple[Source, ...]:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"can't read the sources in {path}: {exc}") from exc
+    raw_sources = data.get("source")
+    if raw_sources is None:
+        raw_sources = []
+    if not isinstance(raw_sources, list):
+        raise ConfigError(f"{path.name}: 'source' must be a list of [[source]] tables")
     out: list[Source] = []
-    for i, s in enumerate(data.get("source") or []):
+    for i, s in enumerate(raw_sources):
         at = f"{path.name}: source {i + 1}"
+        if not isinstance(s, dict):
+            raise ConfigError(f"{at} must be a table")
         name = " ".join(str(s.get("name") or "").split())
         if not name:
             raise ConfigError(f"{at} has no name")
@@ -96,6 +117,12 @@ def load_sources(path: Path) -> tuple[Source, ...]:
         feeds = s.get("feeds")
         if not isinstance(feeds, dict) or not feeds:
             raise ConfigError(f"{at} has no feeds: add [source.feeds] with section = \"https://...\"")
+        parsed_feeds: list[tuple[str, str]] = []
+        for k, v in feeds.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ConfigError(f"{at}: feed section name must not be empty")
+            sec = k.strip()
+            parsed_feeds.append((sec, _https(v, f"{at}: feed {sec}")))
         unlocked = _https(s["unlocked"], f"{at}: unlocked") if s.get("unlocked") else ""
         if unlocked and access != "paywalled":
             raise ConfigError(f"{at}: unlocked is only for a paywalled source")
@@ -103,7 +130,7 @@ def load_sources(path: Path) -> tuple[Source, ...]:
             raise ConfigError(f"{at} is listed twice")
         out.append(Source(
             name=name,
-            feeds=tuple((str(k), _https(v, f"{at}: feed {k}")) for k, v in feeds.items()),
+            feeds=tuple(parsed_feeds),
             access=access,
             unlocked=unlocked,
             unlocked_label=" ".join(str(s.get("unlocked_label") or "").split()) or (f"{name}, unlocked" if unlocked else ""),
@@ -117,27 +144,82 @@ def load(env: dict[str, str] | None = None) -> Config:
     env = dict(os.environ if env is None else env)
     get = lambda key, default="": (env.get(key) or default).strip()  # noqa: E731 - an empty value counts as unset
 
-    ntfy_url = get("NTFY_URL")
+    raw_ntfy = env.get("NTFY_URL") or ""
+    if raw_ntfy and _has_ctrl(raw_ntfy):
+        raise ConfigError("NTFY_URL must be an http(s) URL without control characters")
+    ntfy_url = raw_ntfy.strip()
     if ntfy_url:
-        parts = urlsplit(ntfy_url)
+        if any(ch.isspace() for ch in ntfy_url):
+            raise ConfigError("NTFY_URL must be an http(s) URL without whitespace")
+        parts = _urlsplit_safe(ntfy_url, "NTFY_URL must be an http(s) URL (https://host/<topic>)")
         if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
-            raise ConfigError(f"NTFY_URL must be an http(s) URL, got {ntfy_url!r}")
+            raise ConfigError("NTFY_URL must be an http(s) URL (https://host/<topic>)")
         if not parts.path.strip("/"):
             raise ConfigError("NTFY_URL must name a topic: https://ntfy.sh/<topic>")
-    tts_url = get("TTS_URL")
+
+    raw_ntfy_token = env.get("NTFY_TOKEN") or ""
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in raw_ntfy_token):
+        raise ConfigError("NTFY_TOKEN must contain only printable ASCII characters without control characters")
+    ntfy_token = raw_ntfy_token.strip()
+
+    raw_brief_url = env.get("BRIEF_URL") or ""
+    if raw_brief_url and _has_ctrl(raw_brief_url):
+        raise ConfigError("BRIEF_URL must not contain control characters")
+    brief_url = raw_brief_url.strip()
+    if brief_url:
+        if any(ch.isspace() for ch in brief_url):
+            raise ConfigError("BRIEF_URL must not contain whitespace")
+        parts = _urlsplit_safe(brief_url, f"BRIEF_URL must be an http(s) URL, got {brief_url!r}")
+        if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
+            raise ConfigError(f"BRIEF_URL must be an http(s) URL, got {brief_url!r}")
+        brief_url = brief_url.rstrip("/")
+
+    raw_tts_url = env.get("TTS_URL") or ""
+    if raw_tts_url and _has_ctrl(raw_tts_url):
+        raise ConfigError("TTS_URL must not contain control characters")
+    tts_url = raw_tts_url.strip()
     if tts_url:
-        parts = urlsplit(tts_url)
+        if any(ch.isspace() for ch in tts_url):
+            raise ConfigError("TTS_URL must not contain whitespace")
+        parts = _urlsplit_safe(tts_url, f"TTS_URL must be an http(s) URL, got {tts_url!r}")
         if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
             raise ConfigError(f"TTS_URL must be an http(s) URL, got {tts_url!r}")
+
+    raw_tts_voice = env.get("TTS_VOICE")
+    if raw_tts_voice:
+        if _has_ctrl(raw_tts_voice):
+            raise ConfigError("TTS_VOICE must not contain control characters")
+        tts_voice = raw_tts_voice.strip()
+        if not tts_voice:
+            raise ConfigError("TTS_VOICE must not be empty")
+    else:
+        tts_voice = "alloy"
+
+    raw_host = env.get("HOST")
+    if raw_host:
+        if _has_ctrl(raw_host):
+            raise ConfigError("HOST must not contain control characters")
+        host = raw_host.strip()
+        if not host or any(ch.isspace() for ch in host):
+            raise ConfigError("HOST must be non-empty without whitespace or control characters")
+    else:
+        host = "0.0.0.0"
+
     tts_format = get("TTS_FORMAT", "mp3").lower()
     if tts_format not in {"mp3", "wav", "ogg"}:
         raise ConfigError(f"TTS_FORMAT must be mp3, wav or ogg, got {tts_format!r}")
-    effort = get("ANTHROPIC_EFFORT", "medium")
+    effort = get("ANTHROPIC_EFFORT", "medium").lower()
     if effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise ConfigError(f"ANTHROPIC_EFFORT must be low, medium, high, xhigh or max, got {effort!r}")
     mode = get("BRIEF_MODE", "internal").lower()
     if mode not in {"internal", "external"}:
         raise ConfigError(f"BRIEF_MODE must be internal or external, got {mode!r}")
+    try:
+        max_window_hours = int(get("MAX_WINDOW_HOURS", "72"))
+    except ValueError as exc:
+        raise ConfigError("MAX_WINDOW_HOURS must be a number") from exc
+    if not 1 <= max_window_hours <= 336:
+        raise ConfigError(f"MAX_WINDOW_HOURS must be between 1 and 336, got {max_window_hours}")
     try:
         port = int(get("PORT", "4960"))
     except ValueError as exc:
@@ -163,13 +245,17 @@ def load(env: dict[str, str] | None = None) -> Config:
         openai_key=get("OPENAI_API_KEY"),
         openai_model=get("OPENAI_MODEL", "gpt-5.4-mini"),
         ntfy_url=ntfy_url,
-        ntfy_token=get("NTFY_TOKEN"),
-        brief_url=get("BRIEF_URL").rstrip("/"),
-        host=get("HOST", "0.0.0.0"),
+        ntfy_token=ntfy_token,
+        brief_url=brief_url,
+        host=host,
         port=port,
-        tweaks=get("BRIEF_TWEAKS") in {"1", "true", "yes"},
+        tweaks=get("BRIEF_TWEAKS").lower() in {"1", "true", "yes"},
         mode=mode,
+        max_window_hours=max_window_hours,
         tts_url=tts_url,
-        tts_voice=get("TTS_VOICE", "alloy"),
+        tts_voice=tts_voice,
         tts_format=tts_format,
+        tts_api_key=get("TTS_API_KEY"),
+        tts_model=get("TTS_MODEL", "tts-1"),
+        tts_auto=get("TTS_AUTO").lower() in {"1", "true", "yes"},
     )
