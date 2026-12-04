@@ -147,14 +147,12 @@ def canonical_id(url: str) -> str:
 
 
 def normalise_id(raw: object, canon_url: str) -> str:
+    """Keep a safe client id, else derive one from the canonical URL."""
     if isinstance(raw, str):
         candidate = raw.strip()
         if candidate and _SAFE_ID_RE.match(candidate) and ".." not in candidate:
             return candidate
     return canonical_id(canon_url)
-
-
-_normalise_id = normalise_id
 
 
 def _normalise_topics(raw: object) -> list[str]:
@@ -281,7 +279,7 @@ class SavedItem:
         archived_raw = data.get("archived", False)
         if not isinstance(archived_raw, bool):
             raise ValidationError("archived must be a boolean")
-        item_id = _normalise_id(data.get("id"), url)
+        item_id = normalise_id(data.get("id"), url)
         saved_at = now or _normalise_saved_at(data.get("saved_at"))
         return cls(
             id=item_id,

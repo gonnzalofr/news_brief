@@ -1398,6 +1398,22 @@ class CanonicalExportTest(unittest.TestCase):
                     export.write_if_changed(dest, "nope")
                 self.assertEqual(dest.read_text(encoding="utf-8"), "# Updated\n")
 
+class NormaliseIdTest(unittest.TestCase):
+    URL = "https://example.com/article"
+
+    def test_keeps_a_safe_id(self):
+        self.assertEqual(saved.normalise_id(" story-1.a_b ", self.URL), "story-1.a_b")
+
+    def test_falls_back_to_the_canonical_id(self):
+        fallback = saved.canonical_id(self.URL)
+        for raw in (None, 7, "", "   ", "../etc", "a..b", "has/slash", "-leading", "x" * 65):
+            with self.subTest(raw=raw):
+                self.assertEqual(saved.normalise_id(raw, self.URL), fallback)
+
+    def test_private_alias_is_gone(self):
+        self.assertFalse(hasattr(saved, "_normalise_id"))
+
+
 
 if __name__ == "__main__":
     unittest.main()
