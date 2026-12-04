@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _YAML_BARE_SLUG = re.compile(r"^[a-z0-9-]+$")
-_MD_DEST_UNSAFE = re.compile(r"[\s()]")
+_MD_DEST_UNSAFE = re.compile(r"[\s()\\]")
 
 
 def obsidian_slug(text: str) -> str:
@@ -39,6 +39,11 @@ def _clean_inline(value: object) -> str:
 
 def _yaml_scalar(value: object) -> str:
     return json.dumps(_clean_inline(value), ensure_ascii=False)
+
+
+def _yaml_date(raw: object) -> str:
+    cleaned = _clean_inline(raw)
+    return cleaned if _DATE.match(cleaned) else _yaml_scalar(cleaned)
 
 
 def _topic_slugs(topics: Sequence[str]) -> list[str]:
@@ -68,6 +73,8 @@ def _encode_dest_char(match: re.Match[str]) -> str:
         return "%28"
     if ch == ")":
         return "%29"
+    if ch == "\\":
+        return "%5C"
     return quote(ch, safe="")
 
 
@@ -132,7 +139,7 @@ def format_brief_markdown(brief: Brief, tz: ZoneInfo, brief_url: str = "") -> st
         "type: reference",
         "status: active",
         f"topic: {_yaml_topic_list(raw_topics)}",
-        f"date: {_clean_inline(brief.date)}",
+        f"date: {_yaml_date(brief.date)}",
         f"issued: {_yaml_scalar(brief.issued)}",
         f"writer: {_yaml_scalar(writer_clean or 'no model')}",
         "outlets: [" + ", ".join(_yaml_scalar(src) for src in sources) + "]",
@@ -146,7 +153,8 @@ def format_brief_markdown(brief: Brief, tz: ZoneInfo, brief_url: str = "") -> st
     fm.append("tags:")
     fm.extend(f"  - {tag if _YAML_BARE_SLUG.match(tag) else _yaml_scalar(tag)}" for tag in tags)
 
-    safe_base = safe_md_url(brief_url.rstrip("/")) if brief_url else ""
+    cleaned_base = brief_url.strip().rstrip("/") if brief_url else ""
+    safe_base = safe_md_url(cleaned_base) if cleaned_base else ""
     if safe_base:
         fm.append(f"url: {_yaml_scalar(f'{safe_base}/{_clean_inline(brief.date)}')}")
     fm.append("---")
@@ -241,7 +249,7 @@ def format_saved_item_markdown(item: SavedItem) -> str:
         f"topic: {_yaml_topic_list(item.topics)}",
     ]
     if note_date:
-        fm.append(f"date: {_clean_inline(note_date)}")
+        fm.append(f"date: {_yaml_date(note_date)}")
     fm.append("source: news-brief")
     if label_clean:
         fm.append(f"outlet: {_yaml_scalar(label_clean)}")
@@ -344,16 +352,43 @@ def format_saved_list_markdown(items: Sequence[SavedItem]) -> str:
     return "\n\n".join(out) + "\n"
 
 
-def atomic_write(dest: Path, content: str) -> None:
-    """Write UTF-8 text atomically with fsync, refusing to overwrite an existing symlink."""
+def _posix_umask() -> int:
+    """Read the process umask on POSIX without mutating it on Linux when /proc is available."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    current = os.umask(0o022)
+    os.umask(current)
+    return current
+
+
+def atomic_write(dest: Path, content: str, *, readable: bool = False) -> None:
+    """Write UTF-8 LF text atomically with fsync, refusing to overwrite an existing symlink.
+
+    When `readable` is True on POSIX, exported notes receive readable permissions (preserving
+    existing file mode or using 0o644 masked by umask); internal store files keep 0o600.
+    """
     if dest.is_symlink():
         raise OSError(f"Refusing to write through symlink: {dest}")
+    target_mode: int | None = None
+    if readable and os.name != "nt":
+        try:
+            target_mode = dest.stat().st_mode & 0o777
+        except FileNotFoundError:
+            target_mode = 0o644 & ~_posix_umask()
+        except OSError:
+            target_mode = None
     fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
+        if target_mode is not None:
+            os.chmod(tmp, target_mode)
         if dest.is_symlink():
             raise OSError(f"Refusing to overwrite symlink: {dest}")
         os.replace(tmp, dest)
@@ -374,5 +409,5 @@ def write_if_changed(dest: Path, content: str) -> bool:
                 return False
         except UnicodeDecodeError:
             pass
-    atomic_write(dest, content)
+    atomic_write(dest, content, readable=True)
     return True

@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import logging
-import os
 import re
 import shutil
 import sys
@@ -84,7 +83,14 @@ def _clean_text(value: object, field_name: str, max_len: int, required: bool = F
 
 def _normalize_authority(netloc: str, scheme: str) -> str:
     """Lowercase host[:port] and drop default port (80 for http, 443 for https)."""
-    parts = urlsplit(f"{scheme}://{netloc}")
+    if not netloc or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in netloc):
+        return ""
+    try:
+        parts = urlsplit(f"{scheme}://{netloc}")
+    except ValueError:
+        return ""
+    if parts.username or parts.password or parts.path or parts.query or parts.fragment:
+        return ""
     host = (parts.hostname or "").lower()
     if not host:
         return ""
@@ -315,18 +321,22 @@ class SavedStore:
         self._lock_path = self.root / ".saved.lock"
 
     def _quarantine_corrupt_unlocked(self, reason: str) -> Path:
+        raw_bytes = self.path.read_bytes()
+        for existing in sorted(self.root.glob("saved.json.corrupt.*")):
+            try:
+                if existing.is_file() and not existing.is_symlink() and existing.read_bytes() == raw_bytes:
+                    log.error("Corrupt saved reading list %s (already backed up at %s): %s", self.path, existing, reason)
+                    return existing
+            except OSError:
+                continue
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = self.root / f"saved.json.corrupt.{ts}"
         n = 1
         while dest.exists():
             dest = self.root / f"saved.json.corrupt.{ts}.{n}"
             n += 1
-        try:
-            os.replace(self.path, dest)
-        except OSError:
-            shutil.copy2(self.path, dest)
-            self.path.unlink(missing_ok=True)
-        log.error("Quarantined corrupt saved reading list %s to %s: %s", self.path, dest, reason)
+        shutil.copy2(self.path, dest)
+        log.error("Backed up corrupt saved reading list %s to %s (leaving original in place): %s", self.path, dest, reason)
         return dest
 
     def _read_unlocked(self) -> list[SavedItem]:
@@ -618,8 +628,10 @@ SAVED_PAGE_JS = """
   const say = msg => { if (statusEl) statusEl.textContent = msg; };
   const copyText = async text => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (e) {}
     }
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -628,15 +640,22 @@ SAVED_PAGE_JS = """
     ta.style.left = "-9999px";
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand("copy");
-    ta.remove();
+    let ok = false;
+    try {
+      ok = Boolean(document.execCommand("copy"));
+    } finally {
+      ta.remove();
+    }
+    if (!ok) throw new Error("copy failed");
   };
   const flash = (btn, label) => {
     const prev = btn.dataset.origLabel || btn.textContent;
     btn.dataset.origLabel = prev;
+    if (btn._flashTimer) window.clearTimeout(btn._flashTimer);
     btn.textContent = label;
     btn.dataset.copied = "true";
-    window.setTimeout(() => {
+    btn._flashTimer = window.setTimeout(() => {
+      btn._flashTimer = 0;
       btn.textContent = prev;
       delete btn.dataset.copied;
     }, 1800);
@@ -647,14 +666,24 @@ SAVED_PAGE_JS = """
       const url = copyBtn.dataset.mdUrl || (copyBtn.dataset.savedId ? ("/api/saved/" + encodeURIComponent(copyBtn.dataset.savedId) + ".md") : "");
       if (!url) return;
       copyBtn.disabled = true;
-      try {
-        const res = await fetch(url, {
-          credentials: "same-origin",
-          headers: {"Accept": "text/markdown"},
-        });
+      const mdPromise = fetch(url, {
+        credentials: "same-origin",
+        headers: {"Accept": "text/markdown"},
+      }).then(res => {
         if (!res.ok) throw new Error("request failed");
-        const md = await res.text();
-        await copyText(md);
+        return res.text();
+      });
+      try {
+        if (navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem === "function") {
+          try {
+            const blobPromise = mdPromise.then(md => new Blob([md], {type: "text/plain"}));
+            await navigator.clipboard.write([new ClipboardItem({"text/plain": blobPromise})]);
+          } catch (clipErr) {
+            await copyText(await mdPromise);
+          }
+        } else {
+          await copyText(await mdPromise);
+        }
         flash(copyBtn, "Copied");
         say("Copied Obsidian Markdown to clipboard.");
       } catch (e) {
@@ -747,7 +776,10 @@ def saved_page(
         kind_label = {"story": "Story", "read": "For later", "line": "Also"}.get(item.kind, "")
         kind_html = f'<span class="saved-kind">{e(kind_label)}</span>' if kind_label else ""
 
-        safe_href = render.safe_url(item.url)
+        try:
+            safe_href = render.safe_url(item.url)
+        except ValueError:
+            safe_href = ""
         headline_html = (
             f'<a href="{e(safe_href)}" target="_blank" rel="noopener">{e(item.headline)}</a>'
             if safe_href
@@ -874,11 +906,15 @@ def check_csrf(headers: Any, brief_url: str = "") -> str | None:
 
     brief_origin: tuple[str, str] | None = None
     if brief_url:
-        bp = urlsplit(brief_url)
-        bscheme = bp.scheme.lower()
-        bauth = _normalize_authority(bp.netloc, bscheme) if bp.netloc and bscheme in {"http", "https"} else ""
-        if bauth:
-            brief_origin = (bscheme, bauth)
+        try:
+            bp = urlsplit(brief_url)
+        except ValueError:
+            bp = None
+        if bp is not None:
+            bscheme = bp.scheme.lower()
+            bauth = _normalize_authority(bp.netloc, bscheme) if bp.netloc and bscheme in {"http", "https"} else ""
+            if bauth:
+                brief_origin = (bscheme, bauth)
 
     allowed_origins: set[tuple[str, str]] = set()
     if brief_origin is not None:
@@ -992,9 +1028,26 @@ def dispatch_get(
                 limit = max(1, min(int(raw_limit), MAX_ITEMS))
             except ValueError:
                 limit = DEFAULT_PAGE_SIZE
+        try:
+            items = saved_store.list()
+        except (SavedStoreError, OSError) as exc:
+            log.error("Failed reading saved store for %s: %s", path, exc)
+            from . import render
+
+            err_html = render._page(
+                "Error · Morning Brief",
+                '<main class="sheet" id="content">'
+                '<header class="plate"><div class="k">500</div><h1 class="n">Something went wrong</h1></header>'
+                '<p class="empty">Could not load your saved reading list just now.</p>'
+                '<footer class="foot"><nav aria-label="Brief navigation">'
+                '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
+                "</nav></footer></main>",
+                tweaks,
+            )
+            return HTTPStatus.INTERNAL_SERVER_ERROR, err_html, "text/html; charset=utf-8", "no-store"
         return (
             HTTPStatus.OK,
-            saved_page(saved_store.list(), tweaks=tweaks, page=page, limit=limit),
+            saved_page(items, tweaks=tweaks, page=page, limit=limit),
             "text/html; charset=utf-8",
             "no-store",
         )
@@ -1053,17 +1106,22 @@ def dispatch_get(
         else:
             shown = all_items
 
-        payload: dict[str, Any] = {
-            "items": [i.to_dict() for i in shown],
-            "counts": {"active": active_count, "archived": archived_count, "total": len(all_items)},
-        }
         if has_paging:
             total_pages = max(1, (len(shown) + limit_num - 1) // limit_num)
             start = (page_num - 1) * limit_num
-            payload["items"] = [i.to_dict() for i in shown[start : start + limit_num]]
-            payload["page"] = page_num
-            payload["limit"] = limit_num
-            payload["total_pages"] = total_pages
+            page_items = shown[start : start + limit_num]
+            payload: dict[str, Any] = {
+                "items": [i.to_dict() for i in page_items],
+                "counts": {"active": active_count, "archived": archived_count, "total": len(all_items)},
+                "page": page_num,
+                "limit": limit_num,
+                "total_pages": total_pages,
+            }
+        else:
+            payload = {
+                "items": [i.to_dict() for i in shown],
+                "counts": {"active": active_count, "archived": archived_count, "total": len(all_items)},
+            }
         return HTTPStatus.OK, json.dumps(payload, ensure_ascii=False), "application/json", "no-store"
 
     return None

@@ -297,16 +297,25 @@ class SavedStoreTest(unittest.TestCase):
                 self.store.add({"url": "https://example.com/new", "headline": "New"})
         self.assertEqual(self.store.path.read_text(encoding="utf-8"), original_text)
 
-        # Corrupt JSON must quarantine to saved.json.corrupt.<utc-ts> and raise SavedStoreError
+        # Corrupt JSON must copy to saved.json.corrupt.<utc-ts>, keep saved.json in place,
+        # and keep raising SavedStoreError on BOTH reads and mutations (never silently wipe!)
         self.store.path.write_text("{truncated json", encoding="utf-8")
         with self.assertLogs("brief.saved", level="ERROR"):
             with self.assertRaises(saved.SavedStoreError):
-                self.store.add({"url": "https://example.com/after-corrupt", "headline": "Should not overwrite"})
+                self.store.list()
         quarantined = list(self.store.root.glob("saved.json.corrupt.*"))
         self.assertEqual(len(quarantined), 1)
         self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{truncated json")
-        # saved.json must NOT have been silently rewritten with a 1-item file
-        self.assertFalse(self.store.path.exists())
+        # saved.json MUST remain in place so subsequent add() never silently starts a 1-item file
+        self.assertTrue(self.store.path.exists())
+        self.assertEqual(self.store.path.read_text(encoding="utf-8"), "{truncated json")
+
+        # Repeated read/mutation on the same corrupt file keeps raising and does NOT spam duplicate copies
+        with self.assertLogs("brief.saved", level="ERROR"):
+            with self.assertRaises(saved.SavedStoreError):
+                self.store.add({"url": "https://example.com/after-corrupt", "headline": "Should not overwrite"})
+        self.assertEqual(len(list(self.store.root.glob("saved.json.corrupt.*"))), 1)
+        self.assertEqual(self.store.path.read_text(encoding="utf-8"), "{truncated json")
 
         # Valid JSON with individual tampered entries still skips bad entries cleanly
         self.store.path.write_text(
@@ -630,6 +639,25 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         )
         self.assertEqual(status, 200)
 
+        # Malformed Host / userinfo / path authority and malformed BRIEF_URL must never 500
+        self.assertEqual(saved._normalize_authority("[::1", "https"), "")
+        self.assertEqual(saved._normalize_authority("evil@brief.example", "https"), "")
+        self.assertEqual(saved._normalize_authority("user:pass@brief.example", "https"), "")
+        self.assertEqual(saved._normalize_authority("brief.example/path", "https"), "")
+        self.assertEqual(saved._normalize_authority("brief.example?q=1", "https"), "")
+        self.assertEqual(saved._normalize_authority("brief.example#frag", "https"), "")
+        self.assertIsNotNone(saved.check_csrf({"Host": "[::1", "Origin": "https://brief.example"}, brief_url="https://[::1"))
+        self.assertIsNotNone(saved.check_csrf({"Host": "evil@brief.example", "Origin": "https://brief.example"}))
+        self.assertIsNotNone(saved.check_csrf({"Host": "brief.example/path", "Origin": "https://brief.example"}))
+        self.assertIsNotNone(saved.check_csrf({"Host": "brief.example", "Origin": "https://evil@brief.example"}))
+
+        status, _, _ = self.post_json(
+            "/api/saved",
+            valid_payload,
+            headers={"Host": "[::1", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+
     def test_mutation_keepalive_framing_close_conn_and_transfer_encoding(self):
         saved_store = SavedStore(self.cfg.data_dir)
         item, _ = saved_store.add({"url": "https://example.com/keepalive", "headline": "Keepalive item"})
@@ -741,12 +769,32 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         status_404, headers_404, _ = self.request("GET", "/api/saved/does-not-exist.md")
         self.assertEqual((status_404, headers_404["Content-Type"]), (404, "application/json"))
 
-        # API pagination (?page=&limit=)
-        status, _, body = self.request("GET", "/api/saved?page=2&limit=2")
+        # API pagination (?page=&limit=) slices before serialising to dicts
+        with mock.patch.object(SavedItem, "to_dict", wraps=SavedItem.to_dict, autospec=True) as spy_to_dict:
+            status, _, body = self.request("GET", "/api/saved?page=2&limit=2")
         self.assertEqual(status, 200)
         paged = json.loads(body)
         self.assertEqual(len(paged["items"]), 2)
         self.assertEqual((paged["page"], paged["limit"], paged["total_pages"]), (2, 2, 3))
+        self.assertEqual(spy_to_dict.call_count, 2)
+
+        # saved_page handles malformed URLs raising ValueError in render.safe_url defensively
+        bad_url_item = SavedItem(
+            id="bad-ipv6",
+            url="http://[::1",
+            headline="Malformed URL item",
+            saved_at="2026-11-22T08:00:00+00:00",
+        )
+        rendered_bad = saved.saved_page([bad_url_item])
+        self.assertIn("Malformed URL item", rendered_bad)
+        self.assertNotIn("[::1", rendered_bad)
+
+        # SAVED_PAGE_JS uses Safari-safe ClipboardItem Promise<Blob>, checks execCommand return value,
+        # and cancels prior flash timer
+        self.assertIn("ClipboardItem", saved.SAVED_PAGE_JS)
+        self.assertIn('document.execCommand("copy")', saved.SAVED_PAGE_JS)
+        self.assertIn("clearTimeout", saved.SAVED_PAGE_JS)
+        self.assertIn("copy failed", saved.SAVED_PAGE_JS)
 
         # HTML pagination (?page=2&limit=2)
         status, _, body = self.request("GET", "/saved?page=2&limit=2")
@@ -772,8 +820,9 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
             status, headers, body = self.request("GET", "/api/saved")
         self.assertEqual((status, headers["Content-Type"]), (500, "application/json"))
         self.assertIn("error", json.loads(body))
+        # saved.json stays in place; a follow-up POST MUST ALSO fail with 500 (never silently wipe!)
+        self.assertTrue(saved_store.path.exists())
 
-        saved_store.path.write_text("{corrupt-again", encoding="utf-8")
         with self.assertLogs("brief.saved", level="ERROR"):
             status, headers, body = self.post_json(
                 "/api/saved",
@@ -782,7 +831,15 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
             )
         self.assertEqual((status, headers["Content-Type"]), (500, "application/json"))
         self.assertIn("error", json.loads(body))
-        self.assertEqual(len(list(saved_store.root.glob("saved.json.corrupt.*"))), 2)
+        self.assertEqual(len(list(saved_store.root.glob("saved.json.corrupt.*"))), 1)
+        self.assertEqual(saved_store.path.read_text(encoding="utf-8"), "{corrupt")
+
+        # GET /saved handles SavedStoreError cleanly with 500 HTML directly in dispatch_get
+        with self.assertLogs("brief.saved", level="ERROR"):
+            resp = saved.dispatch_get("/saved", "", saved_store, tweaks=False)
+        self.assertIsNotNone(resp)
+        self.assertEqual((resp[0], resp[2], resp[3]), (500, "text/html; charset=utf-8", "no-store"))
+        self.assertIn("Could not load", resp[1])
 
         saved_store.path.write_text("{corrupt-cli", encoding="utf-8")
         out, err = io.StringIO(), io.StringIO()
@@ -1237,9 +1294,33 @@ class CanonicalExportTest(unittest.TestCase):
         self.assertIn("## For later", md)
         self.assertIn("> [!warning] Run notes\n> - FT markets: timed out", md)
 
-        # Unsafe brief_url is never emitted
+        # Unsafe brief_url is never emitted; whitespace around valid brief_url is stripped
         md_bad_url = export.format_brief_markdown(brief, TZ, "javascript:alert(1)")
         self.assertNotIn("javascript:", md_bad_url)
+        md_ws_url = export.format_brief_markdown(brief, TZ, "  https://brief.example/  ")
+        self.assertIn('url: "https://brief.example/2026-11-18"\n', md_ws_url)
+
+        # Backslash in URL is percent-encoded as %5C so it cannot escape ) in CommonMark
+        self.assertEqual(
+            export.safe_md_url(r"https://example.com/a\b(c)"),
+            "https://example.com/a%5Cb%28c%29",
+        )
+
+        # Non-ISO date is emitted as a quoted YAML scalar
+        weird_brief = _sample_brief("2026-11-22")
+        weird_brief.date = "2026: bad"
+        weird_md = export.format_brief_markdown(weird_brief, TZ)
+        self.assertIn('date: "2026: bad"\n', weird_md)
+
+    def test_write_if_changed_writes_lf_newlines(self):
+        from brief import export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "lf-note.md"
+            self.assertTrue(export.write_if_changed(dest, "line1\nline2\n"))
+            raw = dest.read_bytes()
+            self.assertEqual(raw, b"line1\nline2\n")
+            self.assertNotIn(b"\r\n", raw)
 
     def test_format_saved_item_and_list_markdown(self):
         from brief import export

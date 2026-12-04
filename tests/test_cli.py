@@ -183,6 +183,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--obsidian", err)
 
+        # Empty/blank --obsidian is rejected with exit 2
+        code, _, err = self.run_cli("export", "--obsidian", "")
+        self.assertEqual(code, 2)
+        self.assertIn("--obsidian", err)
+        code, _, err = self.run_cli("export", "--obsidian", "   ")
+        self.assertEqual(code, 2)
+        self.assertIn("--obsidian", err)
+
         # Unified output matches brief.export.format_brief_markdown identically
         code, md, err = self.run_cli("export", "--markdown")
         self.assertEqual((code, err), (0, ""))
@@ -333,6 +341,49 @@ class CliTest(unittest.TestCase):
         self.assertTrue(shutdown_called.is_set())
         fake_httpd.server_close.assert_called_once()
         fake_worker.join.assert_called_once_with(timeout=30)
+
+    def test_sample_separates_read_and_write_oserror_messages(self):
+        with mock.patch.object(cli, "SAMPLE", Path(self.tmp.name) / "missing-sample.json"):
+            code, _, err = self.run_cli("sample", "--out", str(Path(self.tmp.name) / "out.html"))
+        self.assertEqual(code, 1)
+        self.assertIn("Can't read", err)
+
+        bad_dest = Path(self.tmp.name) / "no-such-dir" / "out.html"
+        code, _, err = self.run_cli("sample", "--out", str(bad_dest))
+        self.assertEqual(code, 1)
+        self.assertIn("Can't write", err)
+
+    def test_serve_closes_httpd_if_start_scheduler_fails_and_restores_signals(self):
+        c = cfg(self.tmp.name, BRIEF_MODE="internal")
+        store = Store(c.data_dir)
+        fake_httpd = mock.Mock()
+        with (
+            mock.patch("brief.server.serve", return_value=fake_httpd),
+            mock.patch("brief.__main__.start_scheduler", side_effect=RuntimeError("boom")),
+        ):
+            with self.assertRaises(RuntimeError):
+                cli._serve(c, store)
+        fake_httpd.server_close.assert_called_once()
+
+        # Restores previous signal handlers on clean exit
+        sig_calls: list[tuple[int, object]] = []
+        fake_httpd2 = mock.Mock()
+        prev_handler = object()
+
+        def fake_signal(sig: int, fn: object) -> object:
+            sig_calls.append((sig, fn))
+            return prev_handler
+
+        with (
+            mock.patch("brief.server.serve", return_value=fake_httpd2),
+            mock.patch("brief.__main__.start_scheduler", return_value=None),
+            mock.patch("signal.signal", side_effect=fake_signal),
+        ):
+            self.assertEqual(cli._serve(c, store), 0)
+        # First two calls install shutdown; last two restore prev_handler
+        self.assertEqual(len(sig_calls), 4)
+        self.assertEqual(sig_calls[2], (signal.SIGTERM, prev_handler))
+        self.assertEqual(sig_calls[3], (signal.SIGINT, prev_handler))
 
 
 if __name__ == "__main__":

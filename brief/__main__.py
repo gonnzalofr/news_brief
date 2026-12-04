@@ -111,8 +111,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.cmd:
         parser.error("the following arguments are required: cmd")
-    if args.cmd == "export" and args.saved_only and not args.obsidian:
-        parser.error("--saved-only requires --obsidian DIR")
+    if args.cmd == "export":
+        if args.obsidian is not None and not args.obsidian.strip():
+            parser.error("--obsidian requires a non-empty directory path")
+        if args.saved_only and not args.obsidian:
+            parser.error("--saved-only requires --obsidian DIR")
     if args.cmd == "audio" and args.date and args.date_opt and args.date != args.date_opt:
         parser.error("conflicting dates: positional date and --date differ")
 
@@ -122,6 +125,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "sample":
         try:
             brief = Brief.from_dict(json.loads(SAMPLE.read_text(encoding="utf-8")))
+        except OSError as exc:
+            print(f"Can't read {SAMPLE}: {exc}", file=sys.stderr)
+            return 1
+        try:
             Path(args.out).write_text(render.brief_page(brief, _sample_tz(), tweaks=args.tweaks), encoding="utf-8")
         except OSError as exc:
             print(f"Can't write {args.out}: {exc}", file=sys.stderr)
@@ -397,33 +404,44 @@ def start_scheduler(cfg: config.Config, store: Store, stop: threading.Event) -> 
 def _serve(cfg: config.Config, store: Store) -> int:
     stop = threading.Event()
     done = threading.Event()
-    httpd = server.serve(cfg, store)
-    worker = start_scheduler(cfg, store, stop)
+    httpd = None
+    worker: threading.Thread | None = None
+    watcher: threading.Thread | None = None
+    prev_sigterm = None
+    prev_sigint = None
+    signals_installed = False
 
     def _watch_shutdown() -> None:
         stop.wait()
-        if not done.is_set():
+        if not done.is_set() and httpd is not None:
             httpd.shutdown()
-
-    watcher = threading.Thread(target=_watch_shutdown, daemon=True)
-    watcher.start()
 
     def shutdown(*_: object) -> None:
         stop.set()
 
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
-    if worker:
-        logging.info("serving on %s:%d; brief daily at %s %s", cfg.host, cfg.port, cfg.run_at.strftime("%H:%M"), cfg.tz.key)
-    else:
-        logging.info("serving on %s:%d; BRIEF_MODE=external, so the brief comes from `fetch` and `ingest`", cfg.host, cfg.port)
     try:
+        httpd = server.serve(cfg, store)
+        worker = start_scheduler(cfg, store, stop)
+        watcher = threading.Thread(target=_watch_shutdown, daemon=True)
+        watcher.start()
+        prev_sigterm = signal.signal(signal.SIGTERM, shutdown)
+        prev_sigint = signal.signal(signal.SIGINT, shutdown)
+        signals_installed = True
+        if worker:
+            logging.info("serving on %s:%d; brief daily at %s %s", cfg.host, cfg.port, cfg.run_at.strftime("%H:%M"), cfg.tz.key)
+        else:
+            logging.info("serving on %s:%d; BRIEF_MODE=external, so the brief comes from `fetch` and `ingest`", cfg.host, cfg.port)
         httpd.serve_forever()
     finally:
         done.set()
         stop.set()
-        watcher.join(timeout=5)
-        httpd.server_close()
+        if signals_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm if prev_sigterm is not None else signal.SIG_DFL)
+            signal.signal(signal.SIGINT, prev_sigint if prev_sigint is not None else signal.SIG_DFL)
+        if watcher is not None:
+            watcher.join(timeout=5)
+        if httpd is not None:
+            httpd.server_close()
         if worker is not None:
             worker.join(timeout=30)
     return 0
