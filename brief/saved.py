@@ -7,9 +7,10 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
 import sys
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from http import HTTPStatus
@@ -18,17 +19,17 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
-from . import feeds
+from . import export, feeds
 from .config import Config
 from .index import slugify
-from .model import Brief
-from .store import _DATE, Store, _write, file_lock
+from .store import _DATE, Store, file_lock
 
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 MAX_REQUEST_BYTES = 16 * 1024  # 16 KiB hard ceiling for JSON mutations
 MAX_ITEMS = 2000
+DEFAULT_PAGE_SIZE = 100
 MAX_ID_LEN = 64
 MAX_URL_LEN = 2048
 MAX_HEADLINE_LEN = 500
@@ -40,12 +41,27 @@ MAX_TOPIC_LEN = 80
 
 VALID_KINDS = frozenset({"story", "read", "line"})
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_YAML_BARE_SLUG = re.compile(r"^[a-z0-9-]+$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+# Re-export canonical Markdown / Obsidian exporter helpers for backward compatibility.
+obsidian_slug = export.obsidian_slug
+format_brief_markdown = export.format_brief_markdown
+format_obsidian_brief = export.format_brief_markdown
+format_item_markdown = export.format_saved_item_markdown
+format_obsidian_reading_list = export.format_saved_list_markdown
+_write_if_changed = export.write_if_changed
+
+
+class SavedStoreError(OSError):
+    """Saved reading list file is corrupt or could not be read safely."""
 
 
 class ValidationError(ValueError):
     """Input failed schema, URL, or size validation."""
+
+
+class _FramingError(ValidationError):
+    """HTTP request framing was invalid before the body could be fully drained."""
 
 
 class PayloadTooLargeError(ValueError):
@@ -191,6 +207,23 @@ def _normalise_saved_at(raw: object) -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _valid_date(raw: str) -> str:
+    if not isinstance(raw, str) or not _DATE.match(raw):
+        raise ValueError(f"invalid brief date: {raw!r}")
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"invalid brief date: {raw!r}") from exc
+
+
+def _short_date(day_str: str, with_year: bool = False) -> str:
+    try:
+        d = date.fromisoformat(day_str)
+        return f"{d.day} {d.strftime('%b %Y')}" if with_year else f"{d.day} {d.strftime('%b')}"
+    except ValueError:
+        return day_str
+
+
 @dataclass
 class SavedItem:
     id: str
@@ -260,6 +293,18 @@ def _sort_items(items: list[SavedItem]) -> list[SavedItem]:
     return sorted(items, key=lambda x: (x.saved_at, x.id), reverse=True)
 
 
+def _unique_id_for(url: str, existing_ids: set[str]) -> str:
+    candidate = canonical_id(url)
+    if candidate not in existing_ids:
+        return candidate
+    suffix = 1
+    while True:
+        alt = hashlib.sha256(f"{url}\0{suffix}".encode("utf-8")).hexdigest()[:16]
+        if alt not in existing_ids:
+            return alt
+        suffix += 1
+
+
 class SavedStore:
     """Concurrency-safe reading list persisted atomically at DATA_DIR/saved.json."""
 
@@ -269,24 +314,46 @@ class SavedStore:
         self.path = self.root / "saved.json"
         self._lock_path = self.root / ".saved.lock"
 
+    def _quarantine_corrupt_unlocked(self, reason: str) -> Path:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = self.root / f"saved.json.corrupt.{ts}"
+        n = 1
+        while dest.exists():
+            dest = self.root / f"saved.json.corrupt.{ts}.{n}"
+            n += 1
+        try:
+            os.replace(self.path, dest)
+        except OSError:
+            shutil.copy2(self.path, dest)
+            self.path.unlink(missing_ok=True)
+        log.error("Quarantined corrupt saved reading list %s to %s: %s", self.path, dest, reason)
+        return dest
+
     def _read_unlocked(self) -> list[SavedItem]:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            log.warning("Skipping corrupt saved reading list %s: %s", self.path, exc)
-            return []
+        except UnicodeDecodeError as exc:
+            dest = self._quarantine_corrupt_unlocked(str(exc))
+            raise SavedStoreError(f"Saved reading list is corrupt and was quarantined to {dest.name}") from exc
+
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            dest = self._quarantine_corrupt_unlocked(str(exc))
+            raise SavedStoreError(f"Saved reading list is corrupt and was quarantined to {dest.name}") from exc
+
         if isinstance(raw, dict):
             entries = raw.get("items")
         elif isinstance(raw, list):
             entries = raw
         else:
-            log.warning("Skipping invalid saved reading list %s: unexpected root type", self.path)
-            return []
+            dest = self._quarantine_corrupt_unlocked("unexpected JSON root type")
+            raise SavedStoreError(f"Saved reading list is corrupt and was quarantined to {dest.name}")
         if not isinstance(entries, list):
-            log.warning("Skipping invalid saved reading list %s: items is not a list", self.path)
-            return []
+            dest = self._quarantine_corrupt_unlocked("items is not a list")
+            raise SavedStoreError(f"Saved reading list is corrupt and was quarantined to {dest.name}")
 
         items: list[SavedItem] = []
         seen_ids: set[str] = set()
@@ -309,7 +376,7 @@ class SavedStore:
     def _write_unlocked(self, items: list[SavedItem]) -> None:
         ordered = _sort_items(items)
         payload = {"version": SCHEMA_VERSION, "items": [i.to_dict() for i in ordered]}
-        _write(self.path, json.dumps(payload, ensure_ascii=False, indent=1))
+        export.atomic_write(self.path, json.dumps(payload, ensure_ascii=False, indent=1))
 
     def list(self, status: str = "all") -> list[SavedItem]:
         """Return saved items newest first; status is 'all', 'active', or 'archived'."""
@@ -337,7 +404,10 @@ class SavedStore:
         return None
 
     def add(self, payload: dict[str, Any]) -> tuple[SavedItem, bool]:
-        """Validate and upsert a bookmark, deduplicating by canonical URL or ID.
+        """Validate and upsert a bookmark, deduplicating by canonical URL first.
+
+        If an incoming item has a different URL whose explicit ID collides with an existing item,
+        it receives a fresh unique canonical ID rather than overwriting the unrelated item.
 
         Returns (item, created).
         """
@@ -351,7 +421,7 @@ class SavedStore:
             items = self._read_unlocked()
             match_idx: int | None = None
             for idx, existing in enumerate(items):
-                if existing.url == incoming.url or existing.id == incoming.id:
+                if existing.url == incoming.url:
                     match_idx = idx
                     break
 
@@ -362,7 +432,7 @@ class SavedStore:
                 saved_at = now_iso if (existing.archived and not archived) else existing.saved_at
                 updated = SavedItem(
                     id=existing.id,
-                    url=incoming.url,
+                    url=existing.url,
                     headline=incoming.headline or existing.headline,
                     summary=incoming.summary if "summary" in payload else existing.summary,
                     source=incoming.source or existing.source,
@@ -376,6 +446,10 @@ class SavedStore:
                 items[match_idx] = updated
                 self._write_unlocked(items)
                 return updated, False
+
+            existing_ids = {i.id for i in items}
+            if incoming.id in existing_ids:
+                incoming.id = _unique_id_for(incoming.url, existing_ids)
 
             if len(items) >= MAX_ITEMS:
                 raise ValidationError(f"reading list limit reached ({MAX_ITEMS} items)")
@@ -435,271 +509,7 @@ class SavedStore:
         return None
 
 
-# --- Obsidian Markdown formatting & vault clip export ---
-
-
-def obsidian_slug(text: str) -> str:
-    """Normalise text into a deterministic lowercase-kebab-case slug."""
-    folded = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
-    return re.sub(r"[^a-z0-9]+", "-", folded).strip("-")
-
-
-def _yaml_scalar(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _yaml_topic_list(topics: list[str]) -> str:
-    slugs: list[str] = []
-    for t in topics:
-        s = obsidian_slug(t) or slugify(t)
-        if s and s not in slugs:
-            slugs.append(s)
-    if not slugs:
-        return "[]"
-    rendered = [s if _YAML_BARE_SLUG.match(s) else _yaml_scalar(s) for s in slugs]
-    return "[" + ", ".join(rendered) + "]"
-
-
-def _md_escape(text: str) -> str:
-    cleaned = " ".join(_CTRL_RE.sub(" ", text).split())
-    return cleaned.replace("[", "\\[").replace("]", "\\]")
-
-
-def _short_date(day_str: str, with_year: bool = False) -> str:
-    try:
-        d = date.fromisoformat(day_str)
-        return f"{d.day} {d.strftime('%b %Y')}" if with_year else f"{d.day} {d.strftime('%b')}"
-    except ValueError:
-        return day_str
-
-
-def _safe_md_url(url: str) -> str:
-    try:
-        return canonical_url(url)
-    except ValidationError:
-        return ""
-
-
-def _when_local(published: str, tz: ZoneInfo) -> str:
-    try:
-        return datetime.fromisoformat(published).astimezone(tz).strftime("%a %H:%M")
-    except ValueError:
-        return published
-
-
-def format_item_markdown(item: SavedItem) -> str:
-    """Render one saved bookmark as an Obsidian note with YAML frontmatter."""
-    note_date = item.brief_date or (item.saved_at[:10] if len(item.saved_at) >= 10 else "")
-    status = "archived" if item.archived else "active"
-    safe_link = _safe_md_url(item.url)
-    fm = [
-        "---",
-        f"title: {_yaml_scalar(item.headline)}",
-        "type: reference",
-        f"status: {status}",
-        f"topic: {_yaml_topic_list(item.topics)}",
-    ]
-    if note_date:
-        fm.append(f"date: {note_date}")
-    fm.append("source: news-brief")
-    if item.label:
-        fm.append(f"outlet: {_yaml_scalar(item.label)}")
-    if safe_link:
-        fm.append(f"url: {_yaml_scalar(safe_link)}")
-    fm.append("---")
-
-    body = ["\n".join(fm), f"# {_md_escape(item.headline)}"]
-    if item.summary:
-        body.append(item.summary)
-
-    meta_lines: list[str] = []
-    if safe_link:
-        link_label = _md_escape(item.label) if item.label else safe_link
-        meta_lines.append(f"- **Source:** [{link_label}]({safe_link})")
-    elif item.label:
-        meta_lines.append(f"- **Source:** {item.label}")
-    if item.brief_date:
-        meta_lines.append(f"- **Brief:** {_short_date(item.brief_date, with_year=True)}")
-    if len(item.saved_at) >= 10 and _DATE.match(item.saved_at[:10]):
-        meta_lines.append(f"- **Saved:** {_short_date(item.saved_at[:10], with_year=True)}")
-    if item.topics:
-        meta_lines.append(f"- **Topics:** {', '.join(item.topics)}")
-    if meta_lines:
-        body.append("\n".join(meta_lines))
-
-    return "\n\n".join(body) + "\n"
-
-
-def format_obsidian_brief(brief: Brief, tz: ZoneInfo, brief_url: str = "") -> str:
-    """Render a Brief as an Obsidian vault reference note with deterministic YAML frontmatter."""
-    day = date.fromisoformat(brief.date)
-    short_date = f"{day.day} {day.strftime('%b %Y')}"
-    heading_date = f"{day.strftime('%a')} {short_date}"
-
-    raw_topics: list[str] = []
-    for s in brief.stories:
-        raw_topics.extend(s.topics)
-
-    sources: list[str] = []
-    for item in [*brief.stories, *brief.lines, *brief.reads]:
-        if item.source and item.source not in sources:
-            sources.append(item.source)
-
-    fm = [
-        "---",
-        f"title: {_yaml_scalar(f'Morning Brief — {short_date}')}",
-        "type: reference",
-        "status: active",
-        f"topic: {_yaml_topic_list(raw_topics)}",
-        f"date: {brief.date}",
-        "source: news-brief",
-        f"writer: {_yaml_scalar(brief.writer or 'no model')}",
-        f"stories: {len(brief.stories)}",
-    ]
-    if sources:
-        fm.append("outlets: [" + ", ".join(_yaml_scalar(src) for src in sources) + "]")
-    if brief_url:
-        base = brief_url.rstrip("/")
-        fm.append(f"url: {_yaml_scalar(f'{base}/{brief.date}')}")
-    fm.append("---")
-
-    out = [
-        "\n".join(fm),
-        f"# Morning Brief — {heading_date}",
-        f"*Written by {brief.writer}.*" if brief.writer else "*The outlets’ own headlines (no model).*",
-    ]
-
-    if not brief.stories:
-        out.append("Nothing new since the last brief.")
-    else:
-        story_blocks = ["## Stories"]
-        for i, s in enumerate(brief.stories, 1):
-            link = _safe_md_url(s.url)
-            title_md = f"[{_md_escape(s.headline)}]({link})" if link else _md_escape(s.headline)
-            lines = [f"### {i}. {title_md} — {s.label}"]
-            meta_parts: list[str] = []
-            if s.weight:
-                meta_parts.append(f"Weight {s.weight}/5")
-            if s.place:
-                meta_parts.append(s.place)
-            if s.topics:
-                meta_parts.append(", ".join(s.topics))
-            if s.published:
-                meta_parts.append(_when_local(s.published, tz))
-            if meta_parts:
-                lines.append(f"*{' · '.join(meta_parts)}*")
-            if s.summary:
-                lines.append("")
-                lines.append(s.summary)
-            safe_also = [(a.label, _safe_md_url(a.url)) for a in s.also if _safe_md_url(a.url)]
-            if safe_also:
-                also_links = ", ".join(f"[{_md_escape(lbl)}]({u})" for lbl, u in safe_also)
-                lines.append("")
-                lines.append(f"*Also reported by* {also_links}")
-            story_blocks.append("\n".join(lines))
-        out.append("\n\n".join(story_blocks))
-
-    if brief.lines:
-        items_md: list[str] = []
-        for x in brief.lines:
-            link = _safe_md_url(x.url)
-            src_md = f"[{_md_escape(x.label)}]({link})" if link else _md_escape(x.label)
-            items_md.append(f"- {x.text} ({src_md})")
-        out.append("## Also\n\n" + "\n".join(items_md))
-
-    if brief.reads:
-        heading = "## For the weekend" if day.weekday() >= 5 else "## For later"
-        reads_md: list[str] = []
-        for r in brief.reads:
-            link = _safe_md_url(r.url)
-            title_md = f"**[{_md_escape(r.headline)}]({link})**" if link else f"**{_md_escape(r.headline)}**"
-            reads_md.append(f"- {title_md} ({r.label})" + (f" — {r.note}" if r.note else ""))
-        out.append(heading + "\n\n" + "\n".join(reads_md))
-
-    if brief.failures:
-        notes = "\n".join(f"> - {f}" for f in brief.failures)
-        out.append("> [!warning] Run notes\n" + notes)
-
-    return "\n\n".join(out) + "\n"
-
-
-def format_obsidian_reading_list(items: list[SavedItem]) -> str:
-    """Render the saved reading list as one deterministic Obsidian reference note."""
-    ordered = _sort_items(items)
-    active = [i for i in ordered if not i.archived]
-    archived = [i for i in ordered if i.archived]
-
-    raw_topics: list[str] = []
-    for item in (active or ordered):
-        raw_topics.extend(item.topics)
-
-    dates: list[str] = []
-    for item in ordered:
-        if len(item.saved_at) >= 10 and _DATE.match(item.saved_at[:10]):
-            dates.append(item.saved_at[:10])
-        elif item.brief_date and _DATE.match(item.brief_date):
-            dates.append(item.brief_date)
-    latest_date = max(dates) if dates else ""
-
-    fm = [
-        "---",
-        'title: "Saved Reading List"',
-        "type: reference",
-        "status: active",
-        f"topic: {_yaml_topic_list(raw_topics)}",
-    ]
-    if latest_date:
-        fm.append(f"date: {latest_date}")
-    fm.extend([
-        "source: news-brief",
-        f"active: {len(active)}",
-        f"archived: {len(archived)}",
-        "---",
-    ])
-
-    def _entry_md(item: SavedItem) -> str:
-        link = _safe_md_url(item.url)
-        title_md = f"**[{_md_escape(item.headline)}]({link})**" if link else f"**{_md_escape(item.headline)}**"
-        meta: list[str] = []
-        if item.label:
-            meta.append(item.label)
-        if item.brief_date:
-            meta.append(_short_date(item.brief_date))
-        elif len(item.saved_at) >= 10 and _DATE.match(item.saved_at[:10]):
-            meta.append(_short_date(item.saved_at[:10]))
-        suffix = f" ({' · '.join(meta)})" if meta else ""
-        lines = [f"- {title_md}{suffix}"]
-        if item.summary:
-            lines.append(f"  {item.summary}")
-        if item.topics:
-            lines.append(f"  *Topics: {', '.join(item.topics)}*")
-        return "\n".join(lines)
-
-    out = ["\n".join(fm), "# Saved Reading List"]
-    if not ordered:
-        out.append("No saved items.")
-        return "\n\n".join(out) + "\n"
-
-    if active:
-        out.append("## Active\n\n" + "\n\n".join(_entry_md(i) for i in active))
-    else:
-        out.append("## Active\n\nNo active items.")
-
-    if archived:
-        out.append("## Archived\n\n" + "\n\n".join(_entry_md(i) for i in archived))
-
-    return "\n\n".join(out) + "\n"
-
-
-def _write_if_changed(path: Path, content: str) -> bool:
-    """Write `content` atomically only when absent or changed. Returns True if written."""
-    try:
-        if path.exists() and path.read_text(encoding="utf-8") == content:
-            return False
-    except (OSError, UnicodeDecodeError):
-        pass
-    _write(path, content)
-    return True
+# --- Obsidian vault clip export ---
 
 
 def export_obsidian(
@@ -726,20 +536,21 @@ def export_obsidian(
 
     def _emit(filename: str, content: str) -> None:
         dest = target_dir / filename
-        if _write_if_changed(dest, content):
+        if export.write_if_changed(dest, content):
             written.append(dest)
         else:
             unchanged.append(dest)
 
     if saved_only:
-        _emit("saved-reading-list.md", format_obsidian_reading_list(saved_store.list()))
+        _emit("saved-reading-list.md", export.format_saved_list_markdown(saved_store.list()))
         return written, unchanged
 
     if day:
-        brief = store.load(day)
+        valid_day = _valid_date(day)
+        brief = store.load(valid_day)
         if brief is None:
-            raise FileNotFoundError(f"No brief for {day}.")
-        _emit(f"{brief.date}-morning-brief.md", format_obsidian_brief(brief, tz, brief_url))
+            raise FileNotFoundError(f"No brief for {valid_day}.")
+        _emit(f"{valid_day}-morning-brief.md", export.format_brief_markdown(brief, tz, brief_url))
         return written, unchanged
 
     brief = store.latest()
@@ -747,9 +558,10 @@ def export_obsidian(
     if brief is None and not items:
         raise FileNotFoundError("No brief or saved items to export.")
     if brief is not None:
-        _emit(f"{brief.date}-morning-brief.md", format_obsidian_brief(brief, tz, brief_url))
+        valid_day = _valid_date(brief.date)
+        _emit(f"{valid_day}-morning-brief.md", export.format_brief_markdown(brief, tz, brief_url))
     if items:
-        _emit("saved-reading-list.md", format_obsidian_reading_list(items))
+        _emit("saved-reading-list.md", export.format_saved_list_markdown(items))
     return written, unchanged
 
 
@@ -777,12 +589,22 @@ _SAVED_CSS = """
 .act-btn[data-copied="true"] { color: var(--accent); border-color: var(--accent); background: var(--surface); }
 .saved-kind { font-style: italic; font-size: 13px; color: var(--muted); }
 .saved-status { font-style: italic; font-size: var(--s-meta); color: var(--muted); margin: 0 0 16px; min-height: 1.4em; }
+.saved-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  margin-top: calc(var(--section) * 0.6); padding-top: 14px; border-top: 1px solid var(--line);
+  font-size: var(--s-meta); font-style: italic; color: var(--muted); }
+.saved-pager a { color: var(--accent); text-decoration: none; font-style: normal; }
+.saved-pager a:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 560px) {
+  [data-saved-page] { --num-col: 72px; }
+}
 @media (max-width: 560px), (pointer: coarse) {
   .act-btn { min-height: 40px; padding: 8px 12px; }
-  .saved-actions { margin-left: 0; }
+  .saved-actions { margin-left: 0; row-gap: 8px; }
+  .saved-pager a { display: inline-flex; align-items: center; min-height: 40px; }
 }
 @media print {
-  .saved-bar, .saved-actions, .saved-status { display: none !important; }
+  .saved-bar, .saved-actions, .saved-status, .saved-pager { display: none !important; }
+  .saved-archived .item h3, .saved-archived .item p { opacity: 1 !important; }
 }
 </style>
 """
@@ -822,14 +644,23 @@ SAVED_PAGE_JS = """
   main.addEventListener("click", async ev => {
     const copyBtn = ev.target.closest("[data-copy-md], [data-copy-all-md]");
     if (copyBtn) {
-      const md = copyBtn.dataset.md || "";
-      if (!md) return;
+      const url = copyBtn.dataset.mdUrl || (copyBtn.dataset.savedId ? ("/api/saved/" + encodeURIComponent(copyBtn.dataset.savedId) + ".md") : "");
+      if (!url) return;
+      copyBtn.disabled = true;
       try {
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          headers: {"Accept": "text/markdown"},
+        });
+        if (!res.ok) throw new Error("request failed");
+        const md = await res.text();
         await copyText(md);
         flash(copyBtn, "Copied");
         say("Copied Obsidian Markdown to clipboard.");
       } catch (e) {
-        say("Could not access clipboard.");
+        say("Could not copy Markdown just now.");
+      } finally {
+        copyBtn.disabled = false;
       }
       return;
     }
@@ -878,14 +709,13 @@ SAVED_PAGE_JS = """
 """
 
 
-def _attr_md(md: str) -> str:
-    """Escape Markdown for safe embedding in an HTML data-* attribute, preserving newlines."""
-    from . import render
-
-    return render.e(md).replace("\r\n", "&#10;").replace("\n", "&#10;")
-
-
-def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
+def saved_page(
+    items: list[SavedItem],
+    tweaks: bool = False,
+    *,
+    page: int = 1,
+    limit: int = DEFAULT_PAGE_SIZE,
+) -> str:
     """Render the calm broadsheet /saved reading list page."""
     from . import render
 
@@ -893,6 +723,15 @@ def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
     ordered = _sort_items(items)
     active = [i for i in ordered if not i.archived]
     archived = [i for i in ordered if i.archived]
+
+    limit = max(1, min(limit, MAX_ITEMS))
+    combined = active + archived
+    total_pages = max(1, (len(combined) + limit - 1) // limit)
+    cur_page = max(1, min(page, total_pages))
+    start = (cur_page - 1) * limit
+    page_items = combined[start : start + limit]
+    shown_active = [i for i in page_items if not i.archived]
+    shown_archived = [i for i in page_items if i.archived]
 
     by_parts: list[str] = []
     if active:
@@ -933,14 +772,16 @@ def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
         if len(item.saved_at) >= 10 and _DATE.match(item.saved_at[:10]):
             rel_parts.append(f'<span class="when">Saved {e(_short_date(item.saved_at[:10]))}</span>')
 
-        item_md = format_item_markdown(item)
         next_arch = "false" if item.archived else "true"
         arch_label = "Restore" if item.archived else "Archive"
         actions = (
             '<span class="saved-actions">'
-            f'<button type="button" class="act-btn" data-copy-md data-md="{_attr_md(item_md)}">Copy as Markdown</button>'
-            f'<button type="button" class="act-btn" data-archive-toggle data-saved-id="{e(item.id)}" data-next-archived="{next_arch}">{arch_label}</button>'
-            f'<button type="button" class="act-btn danger" data-remove-saved data-saved-id="{e(item.id)}">Remove</button>'
+            f'<button type="button" class="act-btn" data-copy-md data-saved-id="{e(item.id)}"'
+            f' aria-label="Copy as Markdown: {e(item.headline)}">Copy as Markdown</button>'
+            f'<button type="button" class="act-btn" data-archive-toggle data-saved-id="{e(item.id)}"'
+            f' data-next-archived="{next_arch}" aria-label="{arch_label}: {e(item.headline)}">{arch_label}</button>'
+            f'<button type="button" class="act-btn danger" data-remove-saved data-saved-id="{e(item.id)}"'
+            f' aria-label="Remove: {e(item.headline)}">Remove</button>'
             "</span>"
         )
         rel_parts.append(actions)
@@ -954,30 +795,49 @@ def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
     toolbar = ""
     if ordered:
         jumps: list[str] = []
-        if active:
+        if shown_active:
             jumps.append(f'<a href="#active">Active ({len(active)})</a>')
-        if archived:
+        if shown_archived:
             jumps.append(f'<a href="#archived">Archived ({len(archived)})</a>')
-        jump_html = '<nav class="jump" aria-label="Reading list sections">' + '<span class="sep" aria-hidden="true">·</span>'.join(jumps) + "</nav>" if jumps else "<span></span>"
-        list_md = format_obsidian_reading_list(ordered)
+        jump_html = (
+            '<nav class="jump" aria-label="Reading list sections">'
+            + '<span class="sep" aria-hidden="true">·</span>'.join(jumps)
+            + "</nav>"
+            if jumps
+            else "<span></span>"
+        )
         toolbar = (
             f'<div class="saved-bar">{jump_html}'
-            f'<button type="button" class="act-btn" data-copy-all-md data-md="{_attr_md(list_md)}">Copy reading list as Markdown</button>'
+            '<button type="button" class="act-btn" data-copy-all-md data-md-url="/api/saved.md">Copy reading list as Markdown</button>'
             "</div>"
         )
 
     sections: list[str] = []
-    if active:
-        rows = "".join(_render_row(i) for i in active)
-        sections.append(f'<section class="saved-section" id="active"><h2>Active</h2><div class="idx">{rows}</div></section>')
-    elif archived:
-        sections.append('<section class="saved-section" id="active"><h2>Active</h2><p class="empty">No active items — everything is archived.</p></section>')
-    else:
+    if not ordered:
         sections.append('<p class="empty">Nothing saved yet. Use Save beside any story or read in a brief to keep it here.</p>')
+    else:
+        if shown_active:
+            rows = "".join(_render_row(i) for i in shown_active)
+            sections.append(f'<section class="saved-section" id="active"><h2>Active</h2><div class="idx">{rows}</div></section>')
+        elif not active and archived and cur_page == 1:
+            sections.append('<section class="saved-section" id="active"><h2>Active</h2><p class="empty">No active items — everything is archived.</p></section>')
+        if shown_archived:
+            rows = "".join(_render_row(i) for i in shown_archived)
+            sections.append(f'<section class="saved-section saved-archived" id="archived"><h2>Archived</h2><div class="idx">{rows}</div></section>')
 
-    if archived:
-        rows = "".join(_render_row(i) for i in archived)
-        sections.append(f'<section class="saved-section saved-archived" id="archived"><h2>Archived</h2><div class="idx">{rows}</div></section>')
+    pager_html = ""
+    if total_pages > 1:
+        def _page_href(p_num: int) -> str:
+            if limit != DEFAULT_PAGE_SIZE:
+                return f"/saved?page={p_num}&limit={limit}"
+            return f"/saved?page={p_num}"
+
+        prev_link = f'<a href="{e(_page_href(cur_page - 1))}">← Newer</a>' if cur_page > 1 else "<span></span>"
+        next_link = f'<a href="{e(_page_href(cur_page + 1))}">Older →</a>' if cur_page < total_pages else "<span></span>"
+        pager_html = (
+            '<nav class="saved-pager" aria-label="Reading list pages">'
+            f"{prev_link}<span>Page {cur_page} of {total_pages}</span>{next_link}</nav>"
+        )
 
     body = (
         f"{_SAVED_CSS}"
@@ -986,6 +846,7 @@ def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
         f"{toolbar}"
         '<p class="saved-status" data-saved-status role="status" aria-live="polite"></p>'
         f'{"".join(sections)}'
+        f"{pager_html}"
         '<footer class="foot"><nav aria-label="Brief navigation">'
         '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
         '<a href="/search">Search</a><a href="/topics">Topics</a>'
@@ -1001,19 +862,15 @@ def saved_page(items: list[SavedItem], tweaks: bool = False) -> str:
 def check_csrf(headers: Any, brief_url: str = "") -> str | None:
     """Validate Origin / Referer / Sec-Fetch-Site for mutating requests.
 
+    Enforces scheme matching whenever BRIEF_URL or X-Forwarded-Proto specifies a scheme.
     Returns an error message string if rejected, or None if allowed.
     """
     sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_fetch and sec_fetch not in {"same-origin", "none"}:
         return "cross-site request rejected"
 
-    host_header = (headers.get("Host") or "").strip()
-    allowed_authorities: set[str] = set()
-    if host_header:
-        for scheme in ("http", "https"):
-            auth = _normalize_authority(host_header, scheme)
-            if auth:
-                allowed_authorities.add(auth)
+    xfp_raw = (headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    forwarded_scheme = xfp_raw if xfp_raw in {"http", "https"} else ""
 
     brief_origin: tuple[str, str] | None = None
     if brief_url:
@@ -1022,6 +879,21 @@ def check_csrf(headers: Any, brief_url: str = "") -> str | None:
         bauth = _normalize_authority(bp.netloc, bscheme) if bp.netloc and bscheme in {"http", "https"} else ""
         if bauth:
             brief_origin = (bscheme, bauth)
+
+    allowed_origins: set[tuple[str, str]] = set()
+    if brief_origin is not None:
+        allowed_origins.add(brief_origin)
+
+    host_header = (headers.get("Host") or "").strip()
+    if host_header:
+        host_schemes: tuple[str, ...] = (forwarded_scheme,) if forwarded_scheme else ("http", "https")
+        for sc in host_schemes:
+            auth = _normalize_authority(host_header, sc)
+            if not auth:
+                continue
+            if brief_origin is not None and auth == brief_origin[1] and sc != brief_origin[0]:
+                continue
+            allowed_origins.add((sc, auth))
 
     def _origin_matches(raw_url: str) -> bool:
         try:
@@ -1034,11 +906,7 @@ def check_csrf(headers: Any, brief_url: str = "") -> str | None:
         auth = _normalize_authority(parts.netloc, scheme)
         if not auth:
             return False
-        if auth in allowed_authorities:
-            return True
-        if brief_origin is not None and (scheme, auth) == brief_origin:
-            return True
-        return False
+        return (scheme, auth) in allowed_origins
 
     origin = (headers.get("Origin") or "").strip()
     if origin:
@@ -1053,21 +921,25 @@ def check_csrf(headers: Any, brief_url: str = "") -> str | None:
 
 
 def _read_json_body(rfile: Any, headers: Any, max_bytes: int = MAX_REQUEST_BYTES) -> dict[str, Any]:
+    if (headers.get("Transfer-Encoding") or "").strip():
+        raise _FramingError("Transfer-Encoding is not supported")
     ctype = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
     if ctype != "application/json":
         raise PermissionError("Content-Type must be application/json")
     raw_len = headers.get("Content-Length")
     if raw_len is None:
-        raise ValidationError("Content-Length header is required")
+        raise _FramingError("Content-Length header is required")
     try:
         length = int(raw_len.strip())
     except ValueError as exc:
-        raise ValidationError("invalid Content-Length header") from exc
+        raise _FramingError("invalid Content-Length header") from exc
     if length < 0:
-        raise ValidationError("invalid Content-Length header")
+        raise _FramingError("invalid Content-Length header")
     if length > max_bytes:
         raise PayloadTooLargeError(f"request body exceeds {max_bytes} bytes")
     raw = rfile.read(length) if length > 0 else b""
+    if len(raw) != length:
+        raise _FramingError("incomplete request body")
     if len(raw) > max_bytes:
         raise PayloadTooLargeError(f"request body exceeds {max_bytes} bytes")
     try:
@@ -1083,22 +955,95 @@ def _json_response(status: int, payload: dict[str, Any], close_conn: bool = Fals
     return status, json.dumps(payload, ensure_ascii=False), "application/json", "no-store", close_conn
 
 
+def _parse_positive_int(raw: str, name: str, *, maximum: int | None = None) -> int:
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValidationError(f"{name} must be an integer") from exc
+    if val < 1 or (maximum is not None and val > maximum):
+        bound = f"between 1 and {maximum}" if maximum is not None else "at least 1"
+        raise ValidationError(f"{name} must be {bound}")
+    return val
+
+
 def dispatch_get(
     path: str,
     query: str,
     saved_store: SavedStore,
     tweaks: bool,
 ) -> tuple[int, str, str, str] | None:
-    """Handle GET /saved and GET /api/saved. Returns (status, body, ctype, cache) or None."""
+    """Handle GET /saved, /api/saved, /api/saved.md, and /api/saved/<id>.md.
+
+    Returns (status, body, ctype, cache) or None.
+    """
     if path == "/saved":
-        return HTTPStatus.OK, saved_page(saved_store.list(), tweaks=tweaks), "text/html; charset=utf-8", "no-store"
+        qs = parse_qs(query, keep_blank_values=False)
+        page = 1
+        limit = DEFAULT_PAGE_SIZE
+        raw_page = (qs.get("page") or [""])[0].strip()
+        if raw_page:
+            try:
+                page = max(1, int(raw_page))
+            except ValueError:
+                page = 1
+        raw_limit = (qs.get("limit") or [""])[0].strip()
+        if raw_limit:
+            try:
+                limit = max(1, min(int(raw_limit), MAX_ITEMS))
+            except ValueError:
+                limit = DEFAULT_PAGE_SIZE
+        return (
+            HTTPStatus.OK,
+            saved_page(saved_store.list(), tweaks=tweaks, page=page, limit=limit),
+            "text/html; charset=utf-8",
+            "no-store",
+        )
+
+    if path == "/api/saved.md":
+        try:
+            items = saved_store.list()
+        except (SavedStoreError, OSError) as exc:
+            log.error("Failed reading saved store for %s: %s", path, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, json.dumps({"error": "reading list storage error"}), "application/json", "no-store"
+        return HTTPStatus.OK, export.format_saved_list_markdown(items), "text/markdown; charset=utf-8", "no-store"
+
+    if path.startswith("/api/saved/") and path.endswith(".md"):
+        raw_id = unquote(path[len("/api/saved/") : -len(".md")])
+        if not raw_id or "/" in raw_id:
+            return HTTPStatus.NOT_FOUND, json.dumps({"error": "saved item not found"}), "application/json", "no-store"
+        try:
+            item = saved_store.get(raw_id)
+        except (SavedStoreError, OSError) as exc:
+            log.error("Failed reading saved store for %s: %s", path, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, json.dumps({"error": "reading list storage error"}), "application/json", "no-store"
+        if item is None:
+            return HTTPStatus.NOT_FOUND, json.dumps({"error": "saved item not found"}), "application/json", "no-store"
+        return HTTPStatus.OK, export.format_saved_item_markdown(item), "text/markdown; charset=utf-8", "no-store"
 
     if path == "/api/saved":
         qs = parse_qs(query, keep_blank_values=False)
         status_filter = (qs.get("status") or ["all"])[0].strip().lower()
         if status_filter not in {"all", "active", "archived"}:
             return HTTPStatus.BAD_REQUEST, json.dumps({"error": "status must be all, active, or archived"}), "application/json", "no-store"
-        all_items = saved_store.list()
+
+        has_paging = "page" in qs or "limit" in qs
+        page_num = 1
+        limit_num = DEFAULT_PAGE_SIZE
+        if has_paging:
+            try:
+                if "page" in qs:
+                    page_num = _parse_positive_int(qs["page"][0], "page")
+                if "limit" in qs:
+                    limit_num = _parse_positive_int(qs["limit"][0], "limit", maximum=MAX_ITEMS)
+            except ValidationError as exc:
+                return HTTPStatus.BAD_REQUEST, json.dumps({"error": str(exc)}), "application/json", "no-store"
+
+        try:
+            all_items = saved_store.list()
+        except (SavedStoreError, OSError) as exc:
+            log.error("Failed reading saved store for %s: %s", path, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, json.dumps({"error": "reading list storage error"}), "application/json", "no-store"
+
         active_count = sum(1 for i in all_items if not i.archived)
         archived_count = len(all_items) - active_count
         if status_filter == "active":
@@ -1107,10 +1052,18 @@ def dispatch_get(
             shown = [i for i in all_items if i.archived]
         else:
             shown = all_items
-        payload = {
+
+        payload: dict[str, Any] = {
             "items": [i.to_dict() for i in shown],
             "counts": {"active": active_count, "archived": archived_count, "total": len(all_items)},
         }
+        if has_paging:
+            total_pages = max(1, (len(shown) + limit_num - 1) // limit_num)
+            start = (page_num - 1) * limit_num
+            payload["items"] = [i.to_dict() for i in shown[start : start + limit_num]]
+            payload["page"] = page_num
+            payload["limit"] = limit_num
+            payload["total_pages"] = total_pages
         return HTTPStatus.OK, json.dumps(payload, ensure_ascii=False), "application/json", "no-store"
 
     return None
@@ -1132,15 +1085,21 @@ def dispatch_mutation(
     if csrf_err is not None:
         return _json_response(HTTPStatus.FORBIDDEN, {"error": csrf_err}, close_conn=True)
 
+    if (headers.get("Transfer-Encoding") or "").strip():
+        return _json_response(HTTPStatus.BAD_REQUEST, {"error": "Transfer-Encoding is not supported"}, close_conn=True)
+
+    body_drained = False
     try:
         if method == "POST" and path == "/api/saved":
             data = _read_json_body(rfile, headers)
+            body_drained = True
             item, created = saved_store.add(data)
             code = HTTPStatus.CREATED if created else HTTPStatus.OK
             return _json_response(code, {"ok": True, "created": created, "item": item.to_dict()})
 
         if method == "POST" and path == "/api/saved/archive":
             data = _read_json_body(rfile, headers)
+            body_drained = True
             key = data.get("id") or data.get("url") or ""
             if not isinstance(key, str) or not key.strip():
                 raise ValidationError("id or url is required")
@@ -1152,6 +1111,7 @@ def dispatch_mutation(
 
         if method == "POST" and path == "/api/saved/remove":
             data = _read_json_body(rfile, headers)
+            body_drained = True
             key = data.get("id") or data.get("url") or ""
             if not isinstance(key, str) or not key.strip():
                 raise ValidationError("id or url is required")
@@ -1160,20 +1120,35 @@ def dispatch_mutation(
                 return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"})
             return _json_response(HTTPStatus.OK, {"ok": True, "id": removed.id})
 
+        if method == "POST" and path.startswith("/api/saved/"):
+            return _json_response(HTTPStatus.NOT_FOUND, {"error": "not found"}, close_conn=True)
+
         if method == "DELETE" and path.startswith("/api/saved/"):
+            delete_close = False
+            raw_len = headers.get("Content-Length")
+            if raw_len is not None and raw_len.strip():
+                try:
+                    del_len = int(raw_len.strip())
+                except ValueError:
+                    return _json_response(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"}, close_conn=True)
+                if del_len < 0:
+                    return _json_response(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"}, close_conn=True)
+                if del_len > 0:
+                    delete_close = True
             raw_id = unquote(path[len("/api/saved/") :])
             if not raw_id or "/" in raw_id:
-                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"})
+                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"}, close_conn=True)
             removed = saved_store.remove(raw_id)
             if removed is None:
-                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"})
-            return _json_response(HTTPStatus.OK, {"ok": True, "id": removed.id})
+                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"}, close_conn=delete_close)
+            return _json_response(HTTPStatus.OK, {"ok": True, "id": removed.id}, close_conn=delete_close)
 
         if method == "PATCH" and path.startswith("/api/saved/"):
             raw_id = unquote(path[len("/api/saved/") :])
             if not raw_id or "/" in raw_id:
-                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"})
+                return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"}, close_conn=True)
             data = _read_json_body(rfile, headers)
+            body_drained = True
             if "archived" not in data:
                 raise ValidationError("archived field is required")
             updated = saved_store.set_archived(raw_id, data["archived"])
@@ -1181,13 +1156,18 @@ def dispatch_mutation(
                 return _json_response(HTTPStatus.NOT_FOUND, {"error": "saved item not found"})
             return _json_response(HTTPStatus.OK, {"ok": True, "item": updated.to_dict()})
 
-        return _json_response(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"})
+        return _json_response(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"}, close_conn=True)
     except PayloadTooLargeError as exc:
         return _json_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}, close_conn=True)
     except PermissionError as exc:
         return _json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": str(exc)}, close_conn=True)
+    except _FramingError as exc:
+        return _json_response(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, close_conn=True)
     except ValidationError as exc:
         return _json_response(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+    except (SavedStoreError, OSError) as exc:
+        log.error("Failed mutating saved store for %s %s: %s", method, path, exc)
+        return _json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "reading list storage error"}, close_conn=not body_drained)
 
 
 # --- CLI integration (`python -m brief saved` & `export --obsidian`) ---
@@ -1203,21 +1183,21 @@ def register_cli(subparsers: argparse._SubParsersAction) -> None:
     act = p.add_subparsers(dest="saved_cmd")
 
     ls = act.add_parser("list", help="list saved items")
-    ls.add_argument("--all", action="store_true", help="include archived items")
-    ls.add_argument("--archived", action="store_true", help="show only archived items")
-    ls.add_argument("--json", action="store_true", help="print output as JSON")
+    ls.add_argument("--all", action="store_true", default=argparse.SUPPRESS, help="include archived items")
+    ls.add_argument("--archived", action="store_true", default=argparse.SUPPRESS, help="show only archived items")
+    ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print output as JSON")
 
     add = act.add_parser("add", help="save an article URL to the reading list")
     add.add_argument("url", help="article http(s) URL")
     add.add_argument("--headline", required=True, help="article headline")
-    add.add_argument("--summary", default="", help="short summary or note")
-    add.add_argument("--source", default="", help="outlet name (e.g. BBC, FT)")
-    add.add_argument("--via", default="", help="access channel (e.g. FT Edit)")
-    add.add_argument("--date", dest="brief_date", default="", metavar="YYYY-MM-DD", help="brief date")
-    add.add_argument("--kind", default="story", choices=sorted(VALID_KINDS), help="item kind")
-    add.add_argument("--topic", dest="topics", action="append", default=[], help="topic tag (repeatable)")
-    add.add_argument("--id", default="", help="optional explicit URL-safe ID")
-    add.add_argument("--json", action="store_true", help="print output as JSON")
+    add.add_argument("--summary", default=None, help="short summary or note")
+    add.add_argument("--source", default=None, help="outlet name (e.g. BBC, FT)")
+    add.add_argument("--via", default=None, help="access channel (e.g. FT Edit)")
+    add.add_argument("--date", dest="brief_date", default=None, metavar="YYYY-MM-DD", help="brief date")
+    add.add_argument("--kind", default=None, choices=sorted(VALID_KINDS), help="item kind")
+    add.add_argument("--topic", dest="topics", action="append", default=None, help="topic tag (repeatable)")
+    add.add_argument("--id", default=None, help="optional explicit URL-safe ID")
+    add.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print output as JSON")
 
     for name, help_text in (
         ("archive", "archive a saved item by ID or URL"),
@@ -1226,7 +1206,7 @@ def register_cli(subparsers: argparse._SubParsersAction) -> None:
     ):
         sp = act.add_parser(name, help=help_text)
         sp.add_argument("id", help="saved item ID or URL")
-        sp.add_argument("--json", action="store_true", help="print output as JSON")
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print output as JSON")
 
 
 def _print_json(value: object) -> None:
@@ -1247,7 +1227,12 @@ def cli_saved(cfg: Config, args: argparse.Namespace) -> int:
             else:
                 status = "active"
             all_items = saved_store.list()
-            shown = saved_store.list(status=status)
+            if status == "active":
+                shown = [i for i in all_items if not i.archived]
+            elif status == "archived":
+                shown = [i for i in all_items if i.archived]
+            else:
+                shown = all_items
             if as_json:
                 active_n = sum(1 for i in all_items if not i.archived)
                 _print_json({
@@ -1269,13 +1254,19 @@ def cli_saved(cfg: Config, args: argparse.Namespace) -> int:
             payload: dict[str, Any] = {
                 "url": args.url,
                 "headline": args.headline,
-                "summary": args.summary,
-                "source": args.source,
-                "via": args.via,
-                "brief_date": args.brief_date,
-                "kind": args.kind,
-                "topics": list(args.topics or []),
             }
+            if args.summary is not None:
+                payload["summary"] = args.summary
+            if args.source is not None:
+                payload["source"] = args.source
+            if args.via is not None:
+                payload["via"] = args.via
+            if args.brief_date is not None:
+                payload["brief_date"] = args.brief_date
+            if args.kind is not None:
+                payload["kind"] = args.kind
+            if args.topics is not None:
+                payload["topics"] = list(args.topics)
             if args.id:
                 payload["id"] = args.id
             item, created = saved_store.add(payload)
@@ -1322,6 +1313,12 @@ def cli_saved(cfg: Config, args: argparse.Namespace) -> int:
             _print_json({"ok": False, "error": str(exc)})
         else:
             print(f"Invalid input: {exc}", file=sys.stderr)
+        return 1
+    except (SavedStoreError, OSError) as exc:
+        if as_json:
+            _print_json({"ok": False, "error": str(exc)})
+        else:
+            print(f"Storage error: {exc}", file=sys.stderr)
         return 1
 
     return 1

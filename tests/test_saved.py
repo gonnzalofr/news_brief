@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import html as html_lib
 import http.client
 import io
 import json
@@ -17,10 +16,10 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from brief import __main__ as cli
-from brief import render, saved, server
+from brief import saved, server
 from brief import store as store_mod
-from brief.model import Brief, Line, Read, Story
-from brief.saved import SavedStore, ValidationError, canonical_url
+from brief.model import Also, Brief, Line, Read, Story
+from brief.saved import SavedItem, SavedStore, ValidationError, canonical_url
 from brief.store import Store
 from tests.helpers import cfg
 
@@ -285,11 +284,31 @@ class SavedStoreTest(unittest.TestCase):
             self.store.add({"url": "https://news.example/flock-test", "headline": "Lock test"})
         self.assertEqual(calls, [FakeFcntl.LOCK_EX, FakeFcntl.LOCK_UN])
 
-    def test_corrupt_saved_json_and_tampered_entries_recover_cleanly(self):
-        self.store.path.write_text("{truncated json", encoding="utf-8")
-        with self.assertLogs("brief.saved", level="WARNING"):
-            self.assertEqual(self.store.list(), [])
+    def test_corrupt_saved_json_quarantined_and_transient_oserror_does_not_wipe(self):
+        # Seed a real item first
+        self.store.add({"url": "https://example.com/keep", "headline": "Keep me"})
+        original_text = self.store.path.read_text(encoding="utf-8")
 
+        # Transient OSError must propagate and NEVER wipe saved.json on add()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("transient EACCES")):
+            with self.assertRaises(PermissionError):
+                self.store.list()
+            with self.assertRaises(PermissionError):
+                self.store.add({"url": "https://example.com/new", "headline": "New"})
+        self.assertEqual(self.store.path.read_text(encoding="utf-8"), original_text)
+
+        # Corrupt JSON must quarantine to saved.json.corrupt.<utc-ts> and raise SavedStoreError
+        self.store.path.write_text("{truncated json", encoding="utf-8")
+        with self.assertLogs("brief.saved", level="ERROR"):
+            with self.assertRaises(saved.SavedStoreError):
+                self.store.add({"url": "https://example.com/after-corrupt", "headline": "Should not overwrite"})
+        quarantined = list(self.store.root.glob("saved.json.corrupt.*"))
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{truncated json")
+        # saved.json must NOT have been silently rewritten with a 1-item file
+        self.assertFalse(self.store.path.exists())
+
+        # Valid JSON with individual tampered entries still skips bad entries cleanly
         self.store.path.write_text(
             json.dumps({
                 "version": 1,
@@ -303,6 +322,42 @@ class SavedStoreTest(unittest.TestCase):
         with self.assertLogs("brief.saved", level="WARNING"):
             items = self.store.list()
         self.assertEqual([i.id for i in items], ["good"])
+
+    def test_write_unlocked_calls_fsync(self):
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=spy_fsync):
+            self.store.add({"url": "https://example.com/durable", "headline": "Durable item"})
+        self.assertGreaterEqual(len(fsync_calls), 1)
+
+    def test_id_collision_with_different_url_preserves_both_items(self):
+        first, created1 = self.store.add({
+            "id": "shared-id",
+            "url": "https://example.com/article-one",
+            "headline": "Article One",
+        })
+        self.assertTrue(created1)
+        self.assertEqual(first.id, "shared-id")
+
+        second, created2 = self.store.add({
+            "id": "shared-id",
+            "url": "https://example.com/article-two",
+            "headline": "Article Two",
+        })
+        self.assertTrue(created2)
+        self.assertNotEqual(second.id, "shared-id")
+        self.assertEqual(second.id, saved.canonical_id("https://example.com/article-two"))
+
+        reloaded = SavedStore(self.store.root).list()
+        self.assertEqual(len(reloaded), 2)
+        by_url = {i.url: i for i in reloaded}
+        self.assertEqual(by_url["https://example.com/article-one"].id, "shared-id")
+        self.assertEqual(by_url["https://example.com/article-two"].id, second.id)
 
 
 class _SavedServerBase(unittest.TestCase):
@@ -546,6 +601,201 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         # Item still intact after blocked CSRF delete
         self.assertEqual(len(json.loads(self.request("GET", "/api/saved")[2])["items"]), 1)
 
+        # Scheme mismatch against BRIEF_URL (http://brief.example vs https://brief.example) -> 403
+        status, _, _ = self.post_json(
+            "/api/saved",
+            valid_payload,
+            headers={"Host": "brief.example", "Origin": "http://brief.example"},
+        )
+        self.assertEqual(status, 403)
+        status, _, _ = self.post_json(
+            "/api/saved",
+            valid_payload,
+            headers={"Host": "brief.example", "Referer": "http://brief.example/saved"},
+        )
+        self.assertEqual(status, 403)
+
+        # X-Forwarded-Proto: https blocks http:// origin for same Host -> 403
+        status, _, _ = self.post_json(
+            "/api/saved",
+            valid_payload,
+            headers={"X-Forwarded-Proto": "https", "Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(status, 403)
+        # Matching https scheme with X-Forwarded-Proto: https is allowed -> 200 (dedup)
+        status, _, _ = self.post_json(
+            "/api/saved",
+            valid_payload,
+            headers={"X-Forwarded-Proto": "https", "Origin": f"https://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(status, 200)
+
+    def test_mutation_keepalive_framing_close_conn_and_transfer_encoding(self):
+        saved_store = SavedStore(self.cfg.data_dir)
+        item, _ = saved_store.add({"url": "https://example.com/keepalive", "headline": "Keepalive item"})
+        empty_rfile = io.BytesIO(b"")
+
+        # Transfer-Encoding rejected with 400 + close_conn=True for POST, PATCH, DELETE
+        for method, path in (
+            ("POST", "/api/saved"),
+            ("PATCH", f"/api/saved/{item.id}"),
+            ("DELETE", f"/api/saved/{item.id}"),
+        ):
+            resp = saved.dispatch_mutation(
+                method,
+                path,
+                {"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+                io.BytesIO(b"0\r\n\r\n"),
+                self.cfg,
+                saved_store,
+            )
+            self.assertIsNotNone(resp)
+            self.assertEqual((resp[0], resp[4]), (400, True), f"{method} {path}")
+
+        # Missing or malformed Content-Length -> 400 + close_conn=True
+        for hdrs in (
+            {"Content-Type": "application/json"},
+            {"Content-Type": "application/json", "Content-Length": "abc"},
+            {"Content-Type": "application/json", "Content-Length": "-5"},
+        ):
+            resp = saved.dispatch_mutation("POST", "/api/saved", hdrs, empty_rfile, self.cfg, saved_store)
+            self.assertEqual((resp[0], resp[4]), (400, True), hdrs)
+
+        # POST /api/saved/<unknown> -> 404 + close_conn=True
+        resp = saved.dispatch_mutation(
+            "POST",
+            "/api/saved/unknown-id",
+            {"Content-Type": "application/json", "Content-Length": "2"},
+            io.BytesIO(b"{}"),
+            self.cfg,
+            saved_store,
+        )
+        self.assertEqual((resp[0], resp[4]), (404, True))
+
+        # 405 Method Not Allowed on /api/saved -> close_conn=True
+        resp = saved.dispatch_mutation(
+            "DELETE", "/api/saved", {"Content-Length": "2"}, io.BytesIO(b"{}"), self.cfg, saved_store
+        )
+        self.assertEqual((resp[0], resp[4]), (405, True))
+
+        # PATCH on nested invalid path -> 404 + close_conn=True
+        resp = saved.dispatch_mutation(
+            "PATCH",
+            "/api/saved/a/b",
+            {"Content-Type": "application/json", "Content-Length": "2"},
+            io.BytesIO(b"{}"),
+            self.cfg,
+            saved_store,
+        )
+        self.assertEqual((resp[0], resp[4]), (404, True))
+
+        # DELETE with non-zero Content-Length -> close_conn=True
+        resp = saved.dispatch_mutation(
+            "DELETE",
+            f"/api/saved/{item.id}",
+            {"Content-Length": "5"},
+            io.BytesIO(b"hello"),
+            self.cfg,
+            saved_store,
+        )
+        self.assertTrue(resp[4])
+
+        # Verify over live HTTP/1.1 socket that Transfer-Encoding closes connection cleanly
+        status, headers, _ = self.request(
+            "POST",
+            "/api/saved",
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            body=b"0\r\n\r\n",
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("Connection", "").lower(), "close")
+
+    def test_markdown_endpoints_and_pagination_and_a11y(self):
+        saved_store = SavedStore(self.cfg.data_dir)
+        items = []
+        for idx in range(5):
+            it, _ = saved_store.add({
+                "id": f"item-{idx}",
+                "url": f"https://example.com/item/{idx}",
+                "headline": f"Story number {idx}",
+                "summary": f"Summary {idx}",
+                "source": "BBC",
+                "brief_date": "2026-11-22",
+                "topics": ["Energy"],
+                "archived": idx >= 3,
+            })
+            items.append(it)
+
+        # GET /api/saved.md returns text/markdown with frontmatter
+        status, headers, body = self.request("GET", "/api/saved.md")
+        self.assertEqual((status, headers["Content-Type"], headers["Cache-Control"]), (200, "text/markdown; charset=utf-8", "no-store"))
+        md_all = body.decode("utf-8")
+        self.assertIn("type: reference\n", md_all)
+        self.assertIn("active: 3\n", md_all)
+        self.assertIn("archived: 2\n", md_all)
+
+        # GET /api/saved/<id>.md returns single-item Markdown; unknown returns 404 JSON
+        status, headers, body = self.request("GET", "/api/saved/item-0.md")
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/markdown; charset=utf-8"))
+        self.assertIn("# Story number 0", body.decode("utf-8"))
+        status_404, headers_404, _ = self.request("GET", "/api/saved/does-not-exist.md")
+        self.assertEqual((status_404, headers_404["Content-Type"]), (404, "application/json"))
+
+        # API pagination (?page=&limit=)
+        status, _, body = self.request("GET", "/api/saved?page=2&limit=2")
+        self.assertEqual(status, 200)
+        paged = json.loads(body)
+        self.assertEqual(len(paged["items"]), 2)
+        self.assertEqual((paged["page"], paged["limit"], paged["total_pages"]), (2, 2, 3))
+
+        # HTML pagination (?page=2&limit=2)
+        status, _, body = self.request("GET", "/saved?page=2&limit=2")
+        self.assertEqual(status, 200)
+        page_html = body.decode("utf-8")
+        self.assertIn("Page 2 of 3", page_html)
+        self.assertIn('href="/saved?page=1&amp;limit=2"', page_html)
+        self.assertIn('href="/saved?page=3&amp;limit=2"', page_html)
+        self.assertEqual(len(re.findall(r'<article class="item"', page_html)), 2)
+
+        # Verify mobile/print CSS rules and headline-scoped aria-labels
+        self.assertIn("row-gap: 8px", page_html)
+        self.assertIn("--num-col: 72px", page_html)
+        self.assertIn(".saved-archived .item h3, .saved-archived .item p { opacity: 1 !important; }", page_html)
+        self.assertNotIn("data-md=", page_html)
+        self.assertIn('aria-label="Copy as Markdown: Story number', page_html)
+        self.assertIn('aria-label="Remove: Story number', page_html)
+
+    def test_corrupt_saved_json_returns_500_on_api_and_exits_1_on_cli(self):
+        saved_store = SavedStore(self.cfg.data_dir)
+        saved_store.path.write_text("{corrupt", encoding="utf-8")
+        with self.assertLogs("brief.saved", level="ERROR"):
+            status, headers, body = self.request("GET", "/api/saved")
+        self.assertEqual((status, headers["Content-Type"]), (500, "application/json"))
+        self.assertIn("error", json.loads(body))
+
+        saved_store.path.write_text("{corrupt-again", encoding="utf-8")
+        with self.assertLogs("brief.saved", level="ERROR"):
+            status, headers, body = self.post_json(
+                "/api/saved",
+                {"url": "https://example.com/x", "headline": "X"},
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+        self.assertEqual((status, headers["Content-Type"]), (500, "application/json"))
+        self.assertIn("error", json.loads(body))
+        self.assertEqual(len(list(saved_store.root.glob("saved.json.corrupt.*"))), 2)
+
+        saved_store.path.write_text("{corrupt-cli", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"DATA_DIR": str(self.cfg.data_dir), "TZ": "Europe/Amsterdam", "NTFY_URL": ""}),
+            redirect_stdout(out),
+            redirect_stderr(err),
+            self.assertLogs("brief.saved", level="ERROR"),
+        ):
+            code = cli.main(["saved", "list"])
+        self.assertEqual(code, 1)
+        self.assertIn("Storage error", err.getvalue())
+
     def test_saved_page_rendering_xss_escaping_and_strict_csp(self):
         # Empty /saved page renders cleanly with strict CSP
         status, headers, body = self.request("GET", "/saved")
@@ -612,10 +862,17 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         self.assertIn("Restore", page)
         self.assertIn("Remove", page)
 
-        # Verify Obsidian YAML frontmatter inside data-md attribute
-        md_match = re.search(r'data-copy-all-md data-md="([^"]+)"', page)
-        self.assertIsNotNone(md_match)
-        decoded_md = html_lib.unescape(md_match.group(1))
+        # /saved must NOT inline bloated data-md attributes; Markdown comes from /api/saved*.md
+        self.assertNotIn("data-md=", page)
+        self.assertIn('data-copy-all-md data-md-url="/api/saved.md"', page)
+        self.assertIn(f'aria-label="Copy as Markdown: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
+        self.assertIn(f'aria-label="Archive: Markets &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; rally"', page)
+        self.assertIn('aria-label="Restore: Archived long read"', page)
+
+        # Verify Obsidian YAML frontmatter via /api/saved.md endpoint
+        status_md, headers_md, body_md = self.request("GET", "/api/saved.md")
+        self.assertEqual((status_md, headers_md["Content-Type"]), (200, "text/markdown; charset=utf-8"))
+        decoded_md = body_md.decode("utf-8")
         self.assertIn("type: reference\n", decoded_md)
         self.assertIn("status: active\n", decoded_md)
         self.assertIn("source: news-brief\n", decoded_md)
@@ -821,12 +1078,44 @@ class ObsidianExportAndCliTest(unittest.TestCase):
         self.assertTrue(added["ok"])
         item_id = added["item"]["id"]
 
-        # List active via `saved --json`
+        # List active via `saved --json` AND `saved --json list` (no child parser flag shadowing!)
         code, out, _ = self.run_cli("saved", "--json")
         self.assertEqual(code, 0)
         listed = json.loads(out)
         self.assertEqual(listed["counts"], {"active": 1, "archived": 0, "total": 1})
         self.assertEqual(listed["items"][0]["id"], item_id)
+
+        code, out, _ = self.run_cli("saved", "--json", "list")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["items"][0]["id"], item_id)
+
+        # Re-adding same URL without optional flags preserves stored summary/via/topics/kind
+        self.saved_store.add({
+            "url": "https://www.bbc.co.uk/news/science-1",
+            "headline": "Battery storage hits record",
+            "summary": "Keep this summary",
+            "source": "BBC",
+            "via": "Special",
+            "kind": "read",
+            "topics": ["Energy", "Tech"],
+        })
+        code, out, _ = self.run_cli(
+            "saved", "add", "https://www.bbc.co.uk/news/science-1",
+            "--headline", "Battery storage hits new record", "--json",
+        )
+        self.assertEqual(code, 0)
+        readded = json.loads(out)["item"]
+        self.assertEqual(readded["headline"], "Battery storage hits new record")
+        self.assertEqual(readded["summary"], "Keep this summary")
+        self.assertEqual(readded["via"], "Special")
+        self.assertEqual(readded["kind"], "read")
+        self.assertEqual(readded["topics"], ["Energy", "Tech"])
+
+        # saved list reads store ONCE under lock
+        with mock.patch.object(SavedStore, "list", wraps=self.saved_store.list) as spy_list:
+            code, _, _ = self.run_cli("saved", "list", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(spy_list.call_count, 1)
 
         # Archive, list archived, unarchive, remove
         self.assertEqual(self.run_cli("saved", "archive", item_id)[0], 0)
@@ -834,9 +1123,199 @@ class ObsidianExportAndCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(json.loads(out)["items"]), 1)
 
+        code, out, _ = self.run_cli("saved", "--archived", "--json", "list")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)["items"]), 1)
+
         self.assertEqual(self.run_cli("saved", "unarchive", item_id)[0], 0)
         self.assertEqual(self.run_cli("saved", "remove", item_id)[0], 0)
         self.assertEqual(self.run_cli("saved", "remove", item_id)[0], 1)
+
+    def test_export_obsidian_rejects_tampered_brief_date_traversal(self):
+        bad_brief = _sample_brief("2026-11-22")
+        bad_brief.date = "../../etc/evil"
+        fake_store = mock.Mock()
+        fake_store.latest.return_value = bad_brief
+        fake_store.load.return_value = bad_brief
+        with self.assertRaises(ValueError):
+            saved.export_obsidian(self.vault_dir, fake_store, self.saved_store, TZ)
+        # With explicit --date, validated day is used as filename (no traversal)
+        written, _ = saved.export_obsidian(self.vault_dir, fake_store, self.saved_store, TZ, day="2026-11-22")
+        self.assertEqual([p.name for p in written], ["2026-11-22-morning-brief.md"])
+
+
+class CanonicalExportTest(unittest.TestCase):
+    def test_format_brief_markdown_frontmatter_nfkd_urls_and_paywalled_also(self):
+        from brief import export
+
+        brief = Brief(
+            date="2026-11-18",  # Wednesday -> "## For later"
+            issued="2026-11-18T07:00:00+01:00",
+            window_start="2026-11-17T07:00:00+01:00",
+            window_end="2026-11-18T07:00:00+01:00",
+            candidates=88,
+            stories=[
+                Story(
+                    id="s1",
+                    url="https://en.wikipedia.org/wiki/Mercury_(planet)?q=a b",
+                    headline="Culiacán\nreport [urgent]\x07",
+                    summary="Summary line.",
+                    weight=5,
+                    topics=["Culiacán", "São Paulo"],
+                    place="Sinaloa",
+                    published="2026-11-18T05:30:00+00:00",
+                    also=[
+                        Also(url="https://www.ft.com/content/paywalled", source="FT", access="paywalled"),
+                        Also(url="https://en.wikipedia.org/wiki/Copper_(element)", source="BBC", access="free"),
+                        Also(url="javascript:alert(1)", source="Evil", access="free"),
+                        Also(url="http://[::1", source="Malformed", access="free"),
+                    ],
+                    source="BBC",
+                    access="free",
+                ),
+                Story(
+                    id="s2",
+                    url="javascript:alert(2)",
+                    headline="Unsafe story URL",
+                    summary="No link should be emitted.",
+                    weight=3,
+                    topics=["Energy"],
+                    place="",
+                    published="2026-11-18T04:00:00+00:00",
+                    also=[],
+                    source="Guardian",
+                    access="free",
+                ),
+            ],
+            lines=[
+                Line("l1", "https://example.com/a_(b)", "Brief\nline\x00note.", "2026-11-18T03:00:00+00:00", source="DW", access="free"),
+                Line("l2", "data:text/html,boom", "Unsafe line URL.", "2026-11-18T03:00:00+00:00", source="DW", access="free"),
+            ],
+            reads=[
+                Read("r1", "https://example.com/read_(1)", "Deep\tdive [1]", "Long note.", "2026-11-18T02:00:00+00:00", source="Guardian", access="free"),
+                Read("r2", "http://[::1", "Bad IPv6 read", "Note.", "2026-11-18T02:00:00+00:00", source="Guardian", access="free"),
+            ],
+            writer="claude-opus-5-5 (Claude)",
+            failures=["FT markets: timed out"],
+        )
+
+        md = export.format_brief_markdown(brief, TZ, "https://brief.example/")
+        self.assertTrue(md.startswith("---\n"))
+        self.assertIn('title: "Morning Brief — 18 Nov 2026"\n', md)
+        self.assertIn("type: reference\n", md)
+        self.assertIn("status: active\n", md)
+        self.assertIn("topic: [culiacan, sao-paulo, energy]\n", md)
+        self.assertIn("date: 2026-11-18\n", md)
+        self.assertIn('issued: "2026-11-18T07:00:00+01:00"\n', md)
+        self.assertIn('writer: "claude-opus-5-5 (Claude)"\n', md)
+        self.assertIn('outlets: ["BBC", "Guardian", "DW"]\n', md)
+        self.assertIn("stories: 2\n", md)
+        self.assertIn("lines: 2\n", md)
+        self.assertIn("reads: 2\n", md)
+        self.assertIn("candidates: 88\n", md)
+        self.assertIn("source: news-brief\n", md)
+        self.assertIn('url: "https://brief.example/2026-11-18"\n', md)
+
+        # Parentheses and spaces percent-encoded in link destinations; control chars stripped
+        self.assertIn("[Culiacán report \\[urgent\\]](https://en.wikipedia.org/wiki/Mercury_%28planet%29?q=a%20b)", md)
+        self.assertIn("[BBC](https://en.wikipedia.org/wiki/Copper_%28element%29)", md)
+        self.assertIn("[DW](https://example.com/a_%28b%29)", md)
+        self.assertIn("**[Deep dive \\[1\\]](https://example.com/read_%281%29)**", md)
+
+        # Paywalled also & unsafe URLs excluded
+        self.assertNotIn("paywalled", md)
+        self.assertNotIn("javascript:", md)
+        self.assertNotIn("data:text/html", md)
+        self.assertNotIn("[::1", md)
+        self.assertIn("### 2. Unsafe story URL — Guardian", md)
+        self.assertIn("- Unsafe line URL. (DW)", md)
+        self.assertIn("- **Bad IPv6 read** (Guardian)", md)
+
+        # Sections & Run notes
+        self.assertIn("## Stories", md)
+        self.assertIn("## Also", md)
+        self.assertIn("## For later", md)
+        self.assertIn("> [!warning] Run notes\n> - FT markets: timed out", md)
+
+        # Unsafe brief_url is never emitted
+        md_bad_url = export.format_brief_markdown(brief, TZ, "javascript:alert(1)")
+        self.assertNotIn("javascript:", md_bad_url)
+
+    def test_format_saved_item_and_list_markdown(self):
+        from brief import export
+
+        item = SavedItem(
+            id="id1",
+            url="https://en.wikipedia.org/wiki/Culiac%C3%A1n_(city)",
+            headline="Culiacán\nreport [draft]",
+            summary="Important context.",
+            source="BBC",
+            via="",
+            brief_date="2026-11-22",
+            kind="story",
+            topics=["Culiacán", "Energy"],
+            saved_at="2026-11-22T08:00:00+00:00",
+            archived=False,
+        )
+        bad_item = SavedItem(
+            id="id2",
+            url="javascript:alert(1)",
+            headline="Bad link",
+            summary="",
+            source="BBC",
+            saved_at="2026-11-21T08:00:00+00:00",
+            archived=True,
+        )
+        one = export.format_saved_item_markdown(item)
+        self.assertIn("topic: [culiacan, energy]\n", one)
+        self.assertIn("[BBC](https://en.wikipedia.org/wiki/Culiac%C3%A1n_%28city%29)", one)
+        self.assertIn("# Culiacán report \\[draft\\]", one)
+
+        listing = export.format_saved_list_markdown([item, bad_item])
+        self.assertIn("topic: [culiacan, energy]\n", listing)
+        self.assertIn("**[Culiacán report \\[draft\\]](https://en.wikipedia.org/wiki/Culiac%C3%A1n_%28city%29)**", listing)
+        self.assertNotIn("javascript:", listing)
+        self.assertIn("- **Bad link**", listing)
+
+    def test_write_if_changed_fsync_and_refuses_symlinks(self):
+        from brief import export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "note.md"
+            fsync_calls: list[int] = []
+            real_fsync = os.fsync
+
+            def spy_fsync(fd: int) -> None:
+                fsync_calls.append(fd)
+                real_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=spy_fsync):
+                self.assertTrue(export.write_if_changed(dest, "# Hello\n"))
+                self.assertEqual(len(fsync_calls), 1)
+                self.assertFalse(export.write_if_changed(dest, "# Hello\n"))
+                self.assertEqual(len(fsync_calls), 1)
+                self.assertTrue(export.write_if_changed(dest, "# Updated\n"))
+                self.assertEqual(len(fsync_calls), 2)
+
+            # Symlink refusal (test real symlink if OS permits, plus deterministic mock check)
+            target = Path(tmp) / "target.md"
+            target.write_text("original", encoding="utf-8")
+            link = Path(tmp) / "link.md"
+            created_real_symlink = False
+            try:
+                link.symlink_to(target)
+                created_real_symlink = True
+            except OSError:
+                pass
+            if created_real_symlink:
+                with self.assertRaises(OSError):
+                    export.write_if_changed(link, "overwritten")
+                self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaises(OSError):
+                    export.write_if_changed(dest, "nope")
+                self.assertEqual(dest.read_text(encoding="utf-8"), "# Updated\n")
 
 
 if __name__ == "__main__":
