@@ -20,6 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:  # Windows: fall back to in-process _RWGate
+    fcntl = None  # type: ignore[assignment]
+
 from .model import Brief
 from .store import file_lock, load_brief_file, valid_date
 
@@ -162,6 +167,8 @@ class _RWGate:
                 self._writer = True
             finally:
                 self._waiting_writers -= 1
+                if not self._writer:
+                    self._cond.notify_all()
         try:
             yield
         finally:
@@ -334,6 +341,17 @@ def _normalise_brief_date(brief: Brief, day: str) -> Brief:
     )
 
 
+def _file_was_replaced(
+    before: tuple[int, int, int] | None,
+    current: tuple[int, int, int] | None,
+) -> bool:
+    if before is None or current is None:
+        return False
+    if before[0] != 0 and current[0] != 0:
+        return current[0] != before[0]
+    return current != before
+
+
 class BriefIndex:
     """Rebuildable SQLite FTS5 sidecar index for DATA_DIR/briefs/*.json."""
 
@@ -342,9 +360,40 @@ class BriefIndex:
         self.briefs_dir = self.root / "briefs"
         self.db_path = self.root / "index.sqlite3"
         self._lock_path = self.root / ".index.lock"
+        self._swap_lock_path = self.root / ".index.swap.lock"
         self._rw_gate = _rw_gate_for(self.db_path)
         self._sync_interval = max(0.0, float(sync_interval))
         self._sync_state: tuple[int | None, float, bool] | None = None
+
+    @contextmanager
+    def _read_swap_lock(self) -> Iterator[None]:
+        """Shared in-process + cross-process lock preventing swap-under-reader races on POSIX."""
+        with self._rw_gate.read():
+            if fcntl is None:
+                yield
+                return
+            self._swap_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._swap_lock_path, "a+b") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def _write_swap_lock(self) -> Iterator[None]:
+        """Exclusive in-process + cross-process lock held only around os.replace + WAL switch."""
+        with self._rw_gate.write():
+            if fcntl is None:
+                yield
+                return
+            self._swap_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._swap_lock_path, "a+b") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _connect(self, path: Path | None = None) -> sqlite3.Connection:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -546,7 +595,10 @@ class BriefIndex:
 
         def _cleanup_tmp() -> None:
             for suffix in ("", "-wal", "-shm", "-journal"):
-                Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
+                try:
+                    Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         _cleanup_tmp()
         try:
@@ -559,18 +611,27 @@ class BriefIndex:
             finally:
                 con.close()
 
-            with self._rw_gate.write():
+            with self._write_swap_lock():
                 os.replace(tmp_db, self.db_path)
+                stale_wal_or_shm = False
                 for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = Path(f"{self.db_path}{suffix}")
                     try:
-                        Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                con2 = self._connect(self.db_path)
-                try:
-                    con2.execute("PRAGMA journal_mode = WAL")
-                finally:
-                    con2.close()
+                        sidecar.unlink(missing_ok=True)
+                    except OSError as exc:
+                        if suffix in ("-wal", "-shm"):
+                            stale_wal_or_shm = True
+                            log.warning(
+                                "Could not remove stale %s (%s); keeping rebuilt index in DELETE journal mode",
+                                sidecar,
+                                exc,
+                            )
+                if not stale_wal_or_shm:
+                    con2 = self._connect(self.db_path)
+                    try:
+                        con2.execute("PRAGMA journal_mode = WAL")
+                    finally:
+                        con2.close()
                 self._sync_state = (dir_mtime_ns, time.monotonic(), len(on_disk) == 0)
             return changes
         except BaseException:
@@ -579,12 +640,16 @@ class BriefIndex:
 
     def _is_db_healthy(self) -> bool:
         try:
-            with self._rw_gate.read():
+            with self._read_swap_lock():
                 con = self._connect()
                 try:
                     if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                         return False
+                    qc = con.execute("PRAGMA quick_check(1)").fetchone()
+                    if qc is None or str(qc[0]).lower() != "ok":
+                        return False
                     con.execute("SELECT 1 FROM briefs LIMIT 1").fetchone()
+                    con.execute("SELECT rowid FROM items_fts LIMIT 1").fetchone()
                     return True
                 finally:
                     con.close()
@@ -594,7 +659,7 @@ class BriefIndex:
     def _recover_from_corruption(self, before_stat: tuple[int, int, int] | None) -> None:
         with file_lock(self._lock_path):
             # If another thread/process already swapped in a healthy DB, skip redundant rebuild.
-            if before_stat is not None and self._db_stat() != before_stat and self._is_db_healthy():
+            if _file_was_replaced(before_stat, self._db_stat()) and self._is_db_healthy():
                 self._sync_state = None
                 return
             self._rebuild_locked()
@@ -628,7 +693,7 @@ class BriefIndex:
             pass
 
         def _op() -> None:
-            with file_lock(self._lock_path), self._rw_gate.read():
+            with file_lock(self._lock_path), self._read_swap_lock():
                 con = self._connect()
                 try:
                     self._ensure_schema(con, wal=True)
@@ -644,7 +709,7 @@ class BriefIndex:
 
         def _op() -> int:
             if not self._needs_scan(force=force):
-                with self._rw_gate.read():
+                with self._read_swap_lock():
                     con = self._connect()
                     try:
                         if con.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
@@ -652,9 +717,15 @@ class BriefIndex:
                     finally:
                         con.close()
 
-            with file_lock(self._lock_path), self._rw_gate.read():
+            with file_lock(self._lock_path), self._read_swap_lock():
                 con = self._connect()
                 try:
+                    if not (
+                        force
+                        or self._needs_scan(force=False)
+                        or con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
+                    ):
+                        return 0
                     return self._sync_locked(con)
                 finally:
                     con.close()
@@ -664,7 +735,7 @@ class BriefIndex:
     def _query(self, fn):
         def _op():
             if not self._needs_scan(force=False):
-                with self._rw_gate.read():
+                with self._read_swap_lock():
                     con = self._connect()
                     try:
                         if con.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
@@ -672,10 +743,14 @@ class BriefIndex:
                     finally:
                         con.close()
 
-            with file_lock(self._lock_path), self._rw_gate.read():
+            with file_lock(self._lock_path), self._read_swap_lock():
                 con = self._connect()
                 try:
-                    self._sync_locked(con)
+                    if (
+                        self._needs_scan(force=False)
+                        or con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
+                    ):
+                        self._sync_locked(con)
                     return fn(con)
                 finally:
                     con.close()

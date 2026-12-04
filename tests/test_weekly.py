@@ -308,6 +308,7 @@ class WeeklyCalendarTest(unittest.TestCase):
             "2026-W47\n",
             "2026-W47/extra",
             "../2026-W47",
+            "٢٠٢٦-W٤٧",  # Unicode Arabic-Indic digits
         ):
             self.assertIsNone(weekly.parse_week(bad), bad)
 
@@ -732,6 +733,14 @@ class WeeklyExternalCliTest(unittest.TestCase):
         # Matching fetch_id clears pending cleanly.
         weekly.clear_pending_weekly(self.store, expected_fetch_id=fetched["fetch_id"])
         self.assertFalse((Path(self.tmp.name) / "weekly-pending.json").exists())
+
+        # Non-UTF-8 --input file returns exit 1 cleanly instead of raising UnicodeDecodeError.
+        bad_utf8 = Path(self.tmp.name) / "bad-utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe\x80\x81")
+        code, out, err = self.run_cli("ingest-weekly", "--input", str(bad_utf8))
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertIn("Can't read", err)
 
 
 class WeeklyRenderSecurityTest(unittest.TestCase):

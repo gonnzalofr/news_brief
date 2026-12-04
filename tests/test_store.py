@@ -234,6 +234,16 @@ class StoreLockingAndResilienceTest(unittest.TestCase):
         self.assertEqual(text_path.read_text(encoding="utf-8"), "café\n")
         self.assertEqual([p.name for p in self.store.root.iterdir() if p.name.startswith(".hello.txt.")], [])
 
+        # A secondary unlink error during cleanup must never mask the primary exception.
+        with (
+            mock.patch("brief.store.os.replace", side_effect=RuntimeError("primary replace failure")),
+            mock.patch.object(Path, "unlink", side_effect=PermissionError("secondary unlink failure")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "primary replace failure"):
+                store_mod.atomic_write_text(text_path, "ignored")
+            with self.assertRaisesRegex(RuntimeError, "primary replace failure"):
+                store_mod.atomic_write_bytes(bytes_path, b"ignored")
+
     def test_clear_pending_compare_and_delete_by_fetch_id(self):
         self.store.save_pending({"version": 2, "fetch_id": "new-id", "brief": {"fetch_id": "new-id"}, "items": []})
         # Stale fetch_id must NOT delete newer pending.json.

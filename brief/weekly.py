@@ -25,7 +25,7 @@ from .store import Store, atomic_write_text, file_lock
 
 log = logging.getLogger(__name__)
 
-WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})\Z")
+WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})\Z", re.ASCII)
 WEEKLY_PENDING_VERSION = 1
 WEEKLY_NARRATIVE_VERSION = 1
 DEFAULT_WRITER = "an external agent"
@@ -1824,7 +1824,7 @@ def _cli_ingest_weekly(cfg: Config, store: Store, args: argparse.Namespace) -> i
             print(f"- {p}", file=sys.stderr)
         _print_json({"ok": False, "errors": shown, "pending": str(pending_path)})
         return 2
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         print(f"Can't read the weekly answer: {exc}", file=sys.stderr)
         _print_json({"ok": False, "errors": [f"can't read the weekly answer: {exc}"]})
         return 1

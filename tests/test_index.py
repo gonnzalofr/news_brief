@@ -371,6 +371,121 @@ class BriefIndexRecoveryAndPerfTest(unittest.TestCase):
         self.assertEqual(self.index.dates(), ["2026-11-22"])
         self.assertEqual(self.index.archive_entries(), [("2026-11-22", "Normalised date story", 1)])
 
+    def test_rebuild_keeps_delete_mode_when_stale_wal_unlink_fails(self):
+        self.store.save(_brief("2026-11-22", [_story("s1", "Energy update")]))
+        self.index.sync()
+
+        wal_path = Path(f"{self.index.db_path}-wal")
+        wal_path.write_bytes(b"stale wal bytes")
+        real_unlink = Path.unlink
+
+        def fail_wal_unlink(self_p: Path, *args, **kwargs):
+            if self_p == wal_path:
+                raise PermissionError("busy wal")
+            return real_unlink(self_p, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "unlink", fail_wal_unlink),
+            self.assertLogs("brief.index", level="WARNING") as logs,
+        ):
+            self.index.rebuild()
+
+        self.assertTrue(any("wal" in m.lower() or "delete" in m.lower() for m in logs.output))
+        # Header format version bytes 18..19 stay (1, 1) (DELETE mode), proving WAL switch was skipped.
+        self.assertEqual(self.index.db_path.read_bytes()[18:20], b"\x01\x01")
+        wal_path.unlink(missing_ok=True)
+        con = self.index._connect()
+        try:
+            jmode = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        finally:
+            con.close()
+        self.assertEqual(jmode, "delete")
+
+    def test_cross_process_swap_flock_uses_lock_sh_for_reads_and_lock_ex_for_rebuild(self):
+        self.store.save(_brief("2026-11-22", [_story("s1", "Trade talks")]))
+        self.index.sync()
+
+        ops: list[int] = []
+
+        class FakeFcntl:
+            LOCK_SH = 1
+            LOCK_EX = 2
+            LOCK_UN = 8
+
+            @staticmethod
+            def flock(_fd: int, op: int) -> None:
+                ops.append(op)
+
+        with mock.patch.object(idx_mod, "fcntl", FakeFcntl):
+            self.assertEqual(self.index.archive_entries(), [("2026-11-22", "Trade talks", 1)])
+            self.assertIn(FakeFcntl.LOCK_SH, ops)
+            ops.clear()
+            self.index.rebuild()
+            self.assertIn(FakeFcntl.LOCK_EX, ops)
+
+    def test_is_db_healthy_detects_corrupt_fts5_shadow_table(self):
+        self.store.save(_brief("2026-11-22", [_story("s1", "Hydrogen fuel")]))
+        self.index.sync()
+        self.assertTrue(self.index._is_db_healthy())
+
+        # Drop items_fts shadow table while keeping briefs table and user_version intact.
+        con = self.index._connect()
+        try:
+            con.execute("DROP TABLE items_fts")
+            con.commit()
+        finally:
+            con.close()
+
+        self.assertFalse(self.index._is_db_healthy())
+
+    def test_double_checked_sync_prevents_thundering_herd_scans_and_rwgate_interrupt(self):
+        self.store.save(_brief("2026-11-22", [_story("s1", "Grid power")]))
+        self.index.sync()
+
+        # Simulate stale _sync_state entering lock, where another thread already updated _sync_state before we acquire it.
+        fresh_state = self.index._sync_state
+        self.index._sync_state = None
+        scan_calls = 0
+        real_scan = idx_mod._scan_brief_files
+
+        def spy_scan(d: Path):
+            nonlocal scan_calls
+            scan_calls += 1
+            return real_scan(d)
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def lock_that_simulates_peer_sync(_path: Path):
+            self.index._sync_state = fresh_state
+            yield
+
+        with (
+            mock.patch.object(idx_mod, "file_lock", lock_that_simulates_peer_sync),
+            mock.patch.object(idx_mod, "_scan_brief_files", side_effect=spy_scan),
+        ):
+            self.assertEqual(self.index.sync(force=False), 0)
+            self.assertEqual(scan_calls, 0)
+
+        # If _RWGate.write() is interrupted during wait(), blocked readers must wake up cleanly.
+        gate = idx_mod._RWGate()
+        reader_done = threading.Event()
+        with gate.read():
+            # Patch wait() on gate._cond to raise InterruptedError on the writer's wait.
+            with mock.patch.object(gate._cond, "wait", side_effect=InterruptedError("cancelled")):
+                with self.assertRaises(InterruptedError):
+                    with gate.write():
+                        pass
+
+        def try_read() -> None:
+            with gate.read():
+                reader_done.set()
+
+        t = threading.Thread(target=try_read)
+        t.start()
+        self.assertTrue(reader_done.wait(timeout=2.0))
+        t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -391,7 +391,7 @@ def _story_paragraph(intro: str, story: Story) -> str:
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
-def _trim_paragraph_to_budget(paragraph: str, budget: int) -> str:
+def _trim_paragraph_to_budget(paragraph: str, budget: int, *, min_sentences: int = 1) -> str:
     if len(paragraph) <= budget:
         return paragraph
     if budget <= 0:
@@ -405,6 +405,8 @@ def _trim_paragraph_to_budget(paragraph: str, budget: int) -> str:
             break
         picked.append(sent)
         used += add
+    if len(picked) < min_sentences:
+        return ""
     return " ".join(picked)
 
 
@@ -438,7 +440,7 @@ def _trim_script(paragraphs: list[str], max_chars: int) -> str:
             kept.append(para)
             remaining -= needed
         else:
-            partial = _trim_paragraph_to_budget(para, remaining - 2)
+            partial = _trim_paragraph_to_budget(para, remaining - 2, min_sentences=2)
             if partial:
                 kept.append(partial)
             break
@@ -641,14 +643,15 @@ def _mp3_duration_seconds(path: Path) -> int | None:
             pos += 1
             continue
 
-        # Check for Xing/Info VBR header in Layer III first frame.
+        # Check for Xing/Info VBR header in Layer III first frame (accounting for optional 2-byte CRC).
         if layer == 1:
             is_mono = ((b3 >> 6) & 0x03) == 3
+            crc_offset = 2 if (b1 & 0x01) == 0 else 0
             if ver == 3:
-                xing_off = pos + (21 if is_mono else 36)
+                xing_off = pos + (21 if is_mono else 36) + crc_offset
                 samples_per_frame = 1152
             else:
-                xing_off = pos + (13 if is_mono else 21)
+                xing_off = pos + (13 if is_mono else 21) + crc_offset
                 samples_per_frame = 576
             if xing_off + 12 <= len(buf) and buf[xing_off : xing_off + 4] in (b"Xing", b"Info"):
                 flags = struct.unpack(">I", buf[xing_off + 4 : xing_off + 8])[0]
@@ -672,8 +675,9 @@ def _ogg_duration_seconds(path: Path) -> int | None:
             return None
         with open(path, "rb") as fh:
             head = fh.read(4096)
-            if not head.startswith(b"OggS"):
+            if len(head) < 27 or not head.startswith(b"OggS"):
                 return None
+            serial = head[14:18]
             sample_rate = 0
             pre_skip = 0
             opus_idx = head.find(b"OpusHead")
@@ -699,7 +703,7 @@ def _ogg_duration_seconds(path: Path) -> int | None:
         idx = tail.rfind(b"OggS", 0, search_end)
         if idx == -1:
             break
-        if idx + 14 <= len(tail) and tail[idx + 4] == 0:
+        if idx + 27 <= len(tail) and tail[idx + 4] == 0 and tail[idx + 14 : idx + 18] == serial:
             cand = struct.unpack("<q", tail[idx + 6 : idx + 14])[0]
             if cand > 0:
                 granule = cand
@@ -1210,6 +1214,8 @@ def _safe_base_url(url: str) -> str:
     cleaned = (url or "").strip().rstrip("/")
     if not cleaned:
         return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
     parts = urlsplit(cleaned)
     if parts.scheme.lower() in {"http", "https"} and parts.netloc and parts.hostname:
         return cleaned
@@ -1283,15 +1289,45 @@ def podcast_feed(
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
 
-def _meta_etag_match(meta: dict[str, object] | None, size_bytes: int, mtime_ns: int) -> str | None:
+_STRICT_ETAG_RE = re.compile(r'\A"[0-9a-fA-F]{8,64}"\Z')
+
+
+def _sidecar_matches_path(meta: dict[str, object], path: Path) -> bool:
+    expected_name = path.name
+    expected_ext = path.suffix.lstrip(".").lower()
+    fname = meta.get("filename")
+    fmt = meta.get("format")
+    matched = False
+    if fname is not None:
+        if not isinstance(fname, str) or fname != expected_name:
+            return False
+        matched = True
+    if fmt is not None:
+        if not isinstance(fmt, str) or fmt.lower() != expected_ext:
+            return False
+        matched = True
+    return matched
+
+
+def _meta_etag_match(
+    meta: dict[str, object] | None,
+    size_bytes: int,
+    mtime_ns: int,
+    *,
+    path: Path | None = None,
+) -> str | None:
     if not isinstance(meta, dict):
         return None
+    if path is not None and not _sidecar_matches_path(meta, path):
+        return None
     etag = meta.get("etag")
-    if not (isinstance(etag, str) and len(etag) >= 4 and etag.startswith('"') and etag.endswith('"')):
+    if not isinstance(etag, str) or not _STRICT_ETAG_RE.match(etag):
         return None
-    if meta.get("bytes") != size_bytes:
+    raw_bytes = meta.get("bytes")
+    if not isinstance(raw_bytes, int) or isinstance(raw_bytes, bool) or raw_bytes != size_bytes:
         return None
-    if "mtime_ns" in meta and meta.get("mtime_ns") != mtime_ns:
+    raw_mtime = meta.get("mtime_ns")
+    if not isinstance(raw_mtime, int) or isinstance(raw_mtime, bool) or raw_mtime != mtime_ns:
         return None
     return etag
 
@@ -1304,7 +1340,9 @@ def _load_sidecar_for_path(path: Path) -> dict[str, object] | None:
     meta_path = path.with_name(f"{day}.json")
     try:
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
+        if not isinstance(raw, dict) or not _sidecar_matches_path(raw, path):
+            return None
+        return raw
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
@@ -1313,7 +1351,7 @@ def cached_etag(path: Path, meta: dict[str, object] | None = None) -> str:
     """Return strong ETag from sidecar metadata when `(bytes, mtime_ns)` matches, else hash `path`."""
     st = path.stat()
     sidecar = meta if meta is not None else _load_sidecar_for_path(path)
-    hit = _meta_etag_match(sidecar, st.st_size, st.st_mtime_ns)
+    hit = _meta_etag_match(sidecar, st.st_size, st.st_mtime_ns, path=path)
     if hit is not None:
         return hit
     with open(path, "rb") as fh:
@@ -1332,8 +1370,9 @@ def stream_etag(fh: object) -> str:
     fileno = getattr(fh, "fileno", None)
     if isinstance(name, (str, os.PathLike)) and callable(fileno):
         try:
+            path = Path(name)
             st = os.fstat(fileno())
-            hit = _meta_etag_match(_load_sidecar_for_path(Path(name)), st.st_size, st.st_mtime_ns)
+            hit = _meta_etag_match(_load_sidecar_for_path(path), st.st_size, st.st_mtime_ns, path=path)
             if hit is not None:
                 fh.seek(0)  # type: ignore[attr-defined]
                 return hit

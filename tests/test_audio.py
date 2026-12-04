@@ -551,6 +551,88 @@ class StubTtsAndCliTest(unittest.TestCase):
         self.assertEqual(root2.find("channel/item/enclosure").attrib["url"], "https://from-cfg.example/audio/2026-11-22.mp3")
         self.assertEqual(root2.find("channel/itunes:image", namespaces=ITUNES_NS).attrib["href"], "https://from-cfg.example/icon-192.png")
 
+    def test_strict_sidecar_etag_validation_rejects_missing_mtime_wrong_format_and_malformed_etag(self):
+        import hashlib
+
+        adir = Path(self.tmp.name) / "audio"
+        adir.mkdir(parents=True, exist_ok=True)
+        mp3_path = adir / "2026-11-21.mp3"
+        payload = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"strict-etag-bytes"
+        mp3_path.write_bytes(payload)
+        st = mp3_path.stat()
+        real_etag = f'"{hashlib.sha256(payload).hexdigest()[:24]}"'
+        meta_path = adir / "2026-11-21.json"
+
+        # 1. Missing mtime_ns -> must NOT trust sidecar ETag (re-hash instead).
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 2. Bool mtime_ns -> must NOT trust sidecar ETag.
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "mtime_ns": True, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 3. Sidecar for another format (.wav) -> must NOT reuse for .mp3.
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.wav", "format": "wav", "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 4. Malformed / CRLF-injecting ETag in sidecar -> must NOT trust.
+        for bad_etag in ('"abc\r\nX-Injected: 1"', '"not-hex-zzzzzzzz"', '"a"b"', '""', '"1234"'):
+            meta_path.write_text(
+                json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "etag": bad_etag}),
+                encoding="utf-8",
+            )
+            self.assertEqual(audio.cached_etag(mp3_path), real_etag, msg=f"accepted bad etag {bad_etag!r}")
+
+    def test_trim_script_drops_dangling_single_sentence_intro_and_hardens_parsers_and_base_url(self):
+        import struct
+
+        opener = "Good morning. This is your Morning Brief for Sunday, 22 November."
+        middle = "Turning to London, from the BBC. A very long headline sentence that intentionally exceeds the remaining character budget by a wide margin."
+        closer = "Have a good morning."
+        # Budget leaves enough room for opener + intro sentence + closer, but NOT intro + headline.
+        budget = len(opener) + 2 + len("Turning to London, from the BBC.") + 2 + len(closer) + 10
+        trimmed = audio._trim_script([opener, middle, closer], max_chars=budget)
+        self.assertLessEqual(len(trimmed), budget)
+        self.assertNotIn("Turning to London, from the BBC.", trimmed)
+        self.assertIn(opener, trimmed)
+        self.assertIn(closer, trimmed)
+
+        # MP3 Xing VBR header WITH 2-byte CRC protection (b1=0xFA, bit 0 == 0 -> Xing at offset 36 + 2 = 38).
+        crc_xing = bytearray(417)
+        crc_xing[0:4] = b"\xff\xfa\x90\x00"  # MPEG1 Layer III, CRC protected (bit 0 = 0), 128 kbps, 44100 Hz, stereo
+        crc_xing[38:42] = b"Xing"
+        crc_xing[42:46] = struct.pack(">I", 1)
+        crc_xing[46:50] = struct.pack(">I", 153)  # 153 * 1152 / 44100 = 4.00s
+        crc_path = Path(self.tmp.name) / "crc_xing.mp3"
+        crc_path.write_bytes(bytes(crc_xing))
+        self.assertEqual(audio._mp3_duration_seconds(crc_path), 4)
+
+        # Ogg serial matching: trailing page with a DIFFERENT serial (0x22222222) must be ignored in favour of serial 0x11111111.
+        serial_a = struct.pack("<I", 0x11111111)
+        serial_b = struct.pack("<I", 0x22222222)
+        opus_hdr = (
+            b"OggS\x00\x02" + struct.pack("<q", 0) + serial_a + struct.pack("<II", 0, 0) + b"\x01\x13"
+            + b"OpusHead\x01\x02" + struct.pack("<HI", 0, 48000) + b"\x00\x00\x00"
+        )
+        page_a = b"OggS\x00\x04" + struct.pack("<q", 48000 * 6) + serial_a + struct.pack("<II", 1, 0) + b"\x00"
+        page_b = b"OggS\x00\x04" + struct.pack("<q", 48000 * 99) + serial_b + struct.pack("<II", 1, 0) + b"\x00"
+        ogg_path = Path(self.tmp.name) / "serial.ogg"
+        ogg_path.write_bytes(opus_hdr + page_a + page_b)
+        self.assertEqual(audio._ogg_duration_seconds(ogg_path), 6)
+
+        # _safe_base_url rejects control characters (CR/LF/NUL/DEL).
+        self.assertEqual(audio._safe_base_url("https://brief.example\r\nX-Evil: 1"), "")
+        self.assertEqual(audio._safe_base_url("https://brief.example/\x00bad"), "")
+
 
 class AudioServerAndPodcastTest(unittest.TestCase):
     def setUp(self):
