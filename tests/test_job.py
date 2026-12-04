@@ -2,9 +2,10 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 from zoneinfo import ZoneInfo
 
-from brief import job, render, scheduler
+from brief import feeds, job, render, scheduler
 from brief.store import Store
 from tests.helpers import art, cfg
 from tests.test_llm import Fake
@@ -98,6 +99,105 @@ class JobTest(unittest.TestCase):
                 self.assertIn(f'data-theme-choice="{choice}"', body)
         self.assertIn(':root[data-theme="dark"]', render.CSS)
         self.assertIn(':root:not([data-theme="light"])', render.CSS)
+
+    def test_collect_wires_feed_cache_when_using_real_feeds_fetch(self):
+        seen_kwargs = {}
+
+        def spy_fetch(sources, *, cache_path=None):
+            seen_kwargs["cache_path"] = cache_path
+            return list(ARTICLES), []
+
+        with mock.patch("brief.feeds.fetch", spy_fetch):
+            job.collect(self.cfg, self.store, NOW, push=False, fetch=feeds.fetch, send=self.send)
+        self.assertEqual(seen_kwargs.get("cache_path"), self.store.root / "feed-cache.json")
+
+    def test_all_paywalled_candidates_skip_llm_and_publish_empty_brief(self):
+        shut = [art(1, "Paywalled 1", 18, access="paywalled"), art(2, "Paywalled 2", 8, access="paywalled")]
+        provider = Fake("Claude", ANSWER)
+        b = self.run_job([provider], articles=shut)
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(b.stories, [])
+        self.assertEqual(b.writer, "")
+        self.assertEqual(b.candidates, 2)
+        self.assertIn("Nothing new", self.pushes[0][1])
+
+    def test_secrets_are_scrubbed_from_brief_failures(self):
+        secret_cfg = cfg(
+            self.tmp.name,
+            ANTHROPIC_API_KEY="sk-ant-topsecret",
+            GEMINI_API_KEY="AIzaTopSecret",
+            OPENAI_API_KEY="sk-oa-topsecret",
+            NTFY_URL="https://ntfy.example/super-secret-topic",
+            NTFY_TOKEN="tk-ntfy-secret",
+            TTS_API_KEY="sk-tts-secret",
+        )
+        chain = [
+            Fake("Claude", error=RuntimeError("bad key sk-ant-topsecret and sk-tts-secret")),
+            Fake("Gemini", error=RuntimeError("url https://ntfy.example/super-secret-topic?key=AIzaTopSecret")),
+        ]
+        b = job.run(
+            secret_cfg, self.store, now=NOW,
+            fetch=lambda _: (list(ARTICLES), ["world: leaked tk-ntfy-secret and sk-oa-topsecret"]),
+            chain=chain, send=self.send,
+        )
+        joined = "\n".join(b.failures)
+        for secret in ("sk-ant-topsecret", "AIzaTopSecret", "sk-oa-topsecret", "super-secret-topic", "tk-ntfy-secret", "sk-tts-secret"):
+            self.assertNotIn(secret, joined)
+
+    def test_publish_preserves_unlocked_seen_on_unlocked_feed_error_and_backfill(self):
+        self.store.set_state(last_success="2026-11-21T07:00:00+01:00", unlocked_seen=["prev-pick"])
+        # Transient FT Edit error with empty unlocked list must retain existing unlocked_seen.
+        b = self.run_job([Fake("Claude", ANSWER)], errors=["FT FT Edit: timed out"])
+        self.assertEqual(self.store.state()["unlocked_seen"], ["prev-pick"])
+        self.assertEqual(self.store.state()["last_success"], b.issued)
+
+        # Backfilling a past date must not overwrite last_success or unlocked_seen.
+        past = job.Brief(
+            date="2026-11-18",
+            issued=b.issued,
+            window_start=b.window_start,
+            window_end=b.window_end,
+            candidates=1,
+            stories=b.stories,
+            lines=[],
+            reads=[],
+            writer="backfill",
+        )
+        job.publish(self.cfg, self.store, past, push=False, unlocked=["old-pick"], now=NOW)
+        self.assertEqual(self.store.load("2026-11-18"), past)
+        self.assertEqual(self.store.state()["last_success"], b.issued)
+        self.assertEqual(self.store.state()["unlocked_seen"], ["prev-pick"])
+
+    def test_window_clamps_future_previous_window_end_to_now(self):
+        future = job.Brief(
+            date="2026-11-21",
+            issued="2026-11-21T07:00:00+01:00",
+            window_start="2026-11-20T07:00:00+01:00",
+            window_end="2026-11-25T07:00:00+01:00",
+            candidates=0,
+            stories=[],
+            lines=[],
+            reads=[],
+            writer="",
+        )
+        self.store.save(future)
+        start, end = job.window(self.store, self.cfg, NOW)
+        self.assertLessEqual(start, end)
+        self.assertEqual((start, end), (NOW, NOW))
+
+    def test_publish_calls_on_published_hook_best_effort(self):
+        seen = []
+        b = self.run_job([Fake("Claude", ANSWER)])
+        pushed = job.publish(self.cfg, self.store, b, push=True, send=self.send, on_published=seen.append)
+        self.assertTrue(pushed)
+        self.assertEqual(seen, [b])
+
+        def broken(_brief):
+            raise RuntimeError("tts boom")
+
+        with self.assertLogs("brief.job", level="ERROR"):
+            pushed2 = job.publish(self.cfg, self.store, b, push=True, send=self.send, on_published=broken)
+        self.assertTrue(pushed2)
 
 
 class SchedulerTest(unittest.TestCase):

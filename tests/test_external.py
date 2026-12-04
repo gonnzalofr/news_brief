@@ -220,6 +220,85 @@ class ExternalTest(unittest.TestCase):
         self.assertTrue(pushed)
         self.assertEqual(self.store.load("2026-11-22"), real)
 
+    def test_all_paywalled_external_fetch_and_ingest_fast_path(self):
+        shut = [art(1, "Paywalled 1", 18, access="paywalled"), art(2, "Paywalled 2", 8, access="paywalled")]
+        out = self.fetch(lambda _: (shut, []))
+        self.assertIn("--fallback", out["instructions"]["how"])
+        # Even without fallback=True or valid JSON, ingest publishes empty "Nothing new" brief cleanly.
+        brief, pushed = self.ingest(None)
+        self.assertTrue(pushed)
+        self.assertEqual(brief.stories, [])
+        self.assertEqual(brief.writer, "")
+        self.assertEqual(brief.failures, [])
+        self.assertFalse(self.store.pending_path.exists())
+
+    def test_ingest_clears_pending_before_push_and_preserves_newer_fetch_id(self):
+        out = self.fetch()
+        pending_during_push = []
+
+        def spy_send(url, token, title, message, **kw):
+            pending_during_push.append(self.store.pending_path.exists())
+            self.pushes.append((title, message, kw))
+            return True
+
+        brief, pushed = external.ingest(self.cfg, self.store, json.dumps(ANSWER), now=NOW, send=spy_send, fetch_id=out["fetch_id"])
+        self.assertTrue(pushed)
+        self.assertEqual(pending_during_push, [False])
+        self.assertEqual(self.store.load("2026-11-22"), brief)
+
+        # If a newer fetch overwrote pending.json before clear runs, compare-and-delete keeps the newer pending.json.
+        out1 = self.fetch()
+        newer_pending = {
+            "version": external.PENDING_VERSION,
+            "fetch_id": "newerfetch99",
+            "brief": {**out1["brief"], "fetch_id": "newerfetch99"},
+            "items": out1["items"],
+        }
+        self.store.save_pending(newer_pending)
+        external._clear_pending_if_matching(self.store, out1["fetch_id"])
+        self.assertTrue(self.store.pending_path.exists())
+        self.assertEqual(self.store.load_pending()["fetch_id"], "newerfetch99")
+
+    def test_concurrent_ingest_cannot_double_publish(self):
+        self.fetch()
+        results = []
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def worker():
+            barrier.wait()
+            try:
+                results.append(self.ingest(ANSWER, writer="agent"))
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], external.NoPending)
+
+    def test_load_pending_wraps_malformed_structure_into_no_pending(self):
+        for bad in (
+            {"version": external.PENDING_VERSION},
+            {"version": external.PENDING_VERSION, "brief": "not-a-dict", "items": []},
+            {"version": external.PENDING_VERSION, "brief": {}, "items": "not-a-list"},
+            {"version": external.PENDING_VERSION, "brief": {}, "items": [{"id": "missing-keys"}]},
+        ):
+            with self.subTest(bad=bad):
+                self.store.save_pending(bad)
+                with self.assertRaises(external.NoPending):
+                    external.load_pending(self.store)
+
+    def test_parse_accepts_fence_with_digits_hyphens_and_trailing_spaces(self):
+        for fence in ("```json5   \n", "```json-ld \t\n", "```JSON2\r\n"):
+            text = fence + json.dumps(ANSWER) + "\n```"
+            self.assertEqual(external.parse(text), ANSWER)
+
 
 class ProblemsTest(unittest.TestCase):
     def test_an_answer_that_follows_the_rules_has_none(self):
