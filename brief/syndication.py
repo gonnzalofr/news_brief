@@ -12,6 +12,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
+from . import render
 from .index import BriefMeta, slugify
 from .model import Brief, digest
 
@@ -31,6 +32,17 @@ def _xml_safe(text: object) -> str:
 
 def _esc(text: object) -> str:
     return escape(_xml_safe(text), quote=True)
+
+
+def _html_link(url: object, text: object) -> str:
+    href = render.safe_url(url)
+    if not href:
+        return _esc(text)
+    return f'<a href="{_esc(href)}">{_esc(text)}</a>'
+
+
+def _safe_base(base_url: str) -> str:
+    return render.safe_url(base_url).rstrip("/") if base_url else ""
 
 
 def _short_date(day_str: str) -> str:
@@ -85,15 +97,25 @@ def _entry_text(b: Brief) -> str:
         line = f"{i}. {s.headline} [{s.label}]"
         if s.summary:
             line += f"\n   {s.summary}"
-        line += f"\n   {s.url}"
+        href = render.safe_url(s.url)
+        if href:
+            line += f"\n   {href}"
         parts.append(line)
     if b.lines:
-        parts.append("Also:\n" + "\n".join(f"- {x.text} [{x.label}] ({x.url})" for x in b.lines))
+        line_rows = []
+        for x in b.lines:
+            href = render.safe_url(x.url)
+            line_rows.append(f"- {x.text} [{x.label}] ({href})" if href else f"- {x.text} [{x.label}]")
+        parts.append("Also:\n" + "\n".join(line_rows))
     if b.reads:
-        parts.append(
-            "For later:\n"
-            + "\n".join(f"- {r.headline} [{r.label}]: {r.note} ({r.url})" if r.note else f"- {r.headline} [{r.label}] ({r.url})" for r in b.reads)
-        )
+        read_rows = []
+        for r in b.reads:
+            href = render.safe_url(r.url)
+            row = f"- {r.headline} [{r.label}]: {r.note}" if r.note else f"- {r.headline} [{r.label}]"
+            if href:
+                row += f" ({href})"
+            read_rows.append(row)
+        parts.append("For later:\n" + "\n".join(read_rows))
     return "\n\n".join(parts)
 
 
@@ -106,18 +128,18 @@ def _entry_html(b: Brief) -> str:
         for s in b.stories:
             summary = f"<p>{_esc(s.summary)}</p>" if s.summary else ""
             items.append(
-                f'<li><p><a href="{_esc(s.url)}">{_esc(s.headline)}</a> <small>({_esc(s.label)})</small></p>{summary}</li>'
+                f"<li><p>{_html_link(s.url, s.headline)} <small>({_esc(s.label)})</small></p>{summary}</li>"
             )
         parts.append(f"<ol>{''.join(items)}</ol>")
     if b.lines:
         lis = "".join(
-            f'<li><a href="{_esc(x.url)}">{_esc(x.text)}</a> <small>({_esc(x.label)})</small></li>'
+            f"<li>{_html_link(x.url, x.text)} <small>({_esc(x.label)})</small></li>"
             for x in b.lines
         )
         parts.append(f"<h3>Also</h3><ul>{lis}</ul>")
     if b.reads:
         lis = "".join(
-            f'<li><a href="{_esc(r.url)}">{_esc(r.headline)}</a> <small>({_esc(r.label)})</small>'
+            f"<li>{_html_link(r.url, r.headline)} <small>({_esc(r.label)})</small>"
             + (f" — {_esc(r.note)}" if r.note else "")
             + "</li>"
             for r in b.reads
@@ -140,7 +162,7 @@ def _unique_topics(b: Brief) -> list[tuple[str, str]]:
 
 def atom_feed(briefs: list[Brief], base_url: str = "") -> bytes:
     """Build a valid Atom 1.0 XML feed from recent briefs (newest first)."""
-    base = base_url.rstrip("/")
+    base = _safe_base(base_url)
     feed_href = f"{base}/feed.xml" if base else "/feed.xml"
     home_href = f"{base}/" if base else "/"
     feed_id = f"{base}/feed.xml" if base else "urn:news-brief:feed"
@@ -157,8 +179,9 @@ def atom_feed(briefs: list[Brief], base_url: str = "") -> bytes:
 
     for b in briefs:
         entry = ET.SubElement(root, f"{{{ATOM_NS}}}entry")
-        entry_url = f"{base}/{b.date}" if base else f"/{b.date}"
-        entry_id = f"{base}/{b.date}" if base else f"urn:news-brief:brief:{b.date}"
+        safe_day = _xml_safe(b.date).lstrip("/")
+        entry_url = f"{base}/{safe_day}" if base else f"/{safe_day}"
+        entry_id = f"{base}/{safe_day}" if base else f"urn:news-brief:brief:{safe_day}"
         ts = _rfc3339(b.issued, b.date)
 
         ET.SubElement(entry, f"{{{ATOM_NS}}}id").text = entry_id
@@ -184,11 +207,12 @@ def atom_feed(briefs: list[Brief], base_url: str = "") -> bytes:
 
 def json_feed(briefs: list[Brief], base_url: str = "") -> str:
     """Build a valid JSON Feed 1.1 document from recent briefs (newest first)."""
-    base = base_url.rstrip("/")
+    base = _safe_base(base_url)
     items = []
     for b in briefs:
-        entry_url = f"{base}/{b.date}" if base else f"/{b.date}"
-        entry_id = f"{base}/{b.date}" if base else f"urn:news-brief:brief:{b.date}"
+        safe_day = _xml_safe(b.date).lstrip("/")
+        entry_url = f"{base}/{safe_day}" if base else f"/{safe_day}"
+        entry_id = f"{base}/{safe_day}" if base else f"urn:news-brief:brief:{safe_day}"
         ts = _rfc3339(b.issued, b.date)
         tags = [label for _, label in _unique_topics(b)]
         items.append(
@@ -222,7 +246,7 @@ def json_feed(briefs: list[Brief], base_url: str = "") -> str:
 
 def brief_json(brief: Brief, base_url: str = "") -> dict:
     """Single-brief JSON payload for /api/brief/<YYYY-MM-DD>.json."""
-    return digest(brief, base_url)
+    return digest(brief, _safe_base(base_url))
 
 
 def parse_freshness(
