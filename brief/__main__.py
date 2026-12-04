@@ -1,4 +1,4 @@
-"""python -m brief serve | run | fetch | ingest | latest | check-sources | export | sample"""
+"""python -m brief serve | run | fetch | ingest | latest | check-sources | export | saved | audio | fetch-weekly | ingest-weekly | sample"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import signal
 import sys
 import threading
@@ -14,7 +13,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import audio, config, external, feeds, job, notify, render, saved, scheduler, server, weekly
+from . import audio, config, export, external, feeds, job, notify, render, saved, scheduler, server, weekly
 from .model import Brief, digest
 from .store import Store
 
@@ -22,7 +21,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "samples" / "sample-brief.json"
 VERSION_FILE = ROOT / "VERSION"
 MAX_PROBLEMS = 40  # listed for the agent; the rest are counted
-_TAG_SLUG = re.compile(r"[^a-z0-9]+")
 
 
 def _version() -> str:
@@ -78,18 +76,21 @@ def _parser() -> argparse.ArgumentParser:
     check = sub.add_parser("check-sources", help="validate all configured feeds and report counts without mutating state")
     check.add_argument("--json", action="store_true", help="report per-outlet counts and errors as JSON")
 
-    export = sub.add_parser("export", help="export a brief or reading list as Obsidian-friendly Markdown with YAML frontmatter")
-    export.add_argument("--date", type=_day, metavar="YYYY-MM-DD", help="the day to export; the latest brief by default")
-    export.add_argument("--markdown", action="store_true", help="print as Markdown with YAML frontmatter")
-    export.add_argument("--obsidian", metavar="DIR", help="write deterministic Obsidian vault notes into DIR")
-    export.add_argument("--saved-only", action="store_true", help="with --obsidian, export only the saved reading list")
+    exp = sub.add_parser("export", help="export a brief or reading list as Obsidian-friendly Markdown with YAML frontmatter")
+    exp.add_argument("--date", type=_day, metavar="YYYY-MM-DD", help="the day to export; the latest brief by default")
+    exp_fmt = exp.add_mutually_exclusive_group()
+    exp_fmt.add_argument("--markdown", action="store_true", help="print as Markdown with YAML frontmatter")
+    exp_fmt.add_argument("--obsidian", metavar="DIR", help="write deterministic Obsidian vault notes into DIR")
+    exp.add_argument("--saved-only", action="store_true", help="with --obsidian, export only the saved reading list")
 
     saved.register_cli(sub)
 
     aud = sub.add_parser("audio", help="compile a spoken script or synthesise a daily audio briefing")
     aud.add_argument("date", nargs="?", type=_day, metavar="YYYY-MM-DD", help="the day to synthesise; the latest brief by default")
+    aud.add_argument("--date", dest="date_opt", type=_day, metavar="YYYY-MM-DD", help="the day to synthesise; the latest brief by default")
     aud.add_argument("--script-only", action="store_true", help="print the compiled spoken script without calling TTS")
     aud.add_argument("--force", action="store_true", help="overwrite existing audio for this date")
+    aud.add_argument("--json", action="store_true", help="print the result as JSON")
 
     sample = sub.add_parser("sample", help="render samples/sample-brief.json to a file, with no network")
     sample.add_argument("--out", default="sample.html")
@@ -110,16 +111,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.cmd:
         parser.error("the following arguments are required: cmd")
+    if args.cmd == "export" and args.saved_only and not args.obsidian:
+        parser.error("--saved-only requires --obsidian DIR")
+    if args.cmd == "audio" and args.date and args.date_opt and args.date != args.date_opt:
+        parser.error("conflicting dates: positional date and --date differ")
+
     # Logs go to stderr, so stdout holds only what a command prints (JSON for fetch, ingest, latest --json).
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
 
     if args.cmd == "sample":
-        brief = Brief.from_dict(json.loads(SAMPLE.read_text(encoding="utf-8")))
-        Path(args.out).write_text(render.brief_page(brief, _sample_tz(), tweaks=args.tweaks), encoding="utf-8")
+        try:
+            brief = Brief.from_dict(json.loads(SAMPLE.read_text(encoding="utf-8")))
+            Path(args.out).write_text(render.brief_page(brief, _sample_tz(), tweaks=args.tweaks), encoding="utf-8")
+        except OSError as exc:
+            print(f"Can't write {args.out}: {exc}", file=sys.stderr)
+            return 1
         print(args.out)
         return 0
 
-    cfg = config.load()
+    try:
+        cfg = config.load()
+    except config.ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+
     if args.cmd == "check-sources":
         return _check_sources(cfg, args)
 
@@ -132,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"{brief.date}: {len(brief.stories)} stories, written by {brief.writer or 'no model'}")
         for f in brief.failures:
-            print(f"  failed: {f}")
+            print(f"  failed: {f}", file=sys.stderr)
         return 0
     if args.cmd == "fetch":
         return _fetch(cfg, store, args)
@@ -160,7 +175,11 @@ def _fetch(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
         return 1
     text = json.dumps(out, ensure_ascii=False, indent=1)
     if args.output:
-        Path(args.output).write_text(text + "\n", encoding="utf-8")
+        try:
+            Path(args.output).write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"Can't write {args.output}: {exc}", file=sys.stderr)
+            return 1
         logging.info("wrote %s", args.output)
     else:
         print(text)
@@ -282,105 +301,9 @@ def _check_sources(cfg: config.Config, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def _md_escape(text: str) -> str:
-    return text.replace("[", "\\[").replace("]", "\\]")
-
-
-def _when_local(published: str, tz: ZoneInfo) -> str:
-    try:
-        return datetime.fromisoformat(published).astimezone(tz).strftime("%a %H:%M")
-    except ValueError:
-        return published
-
-
 def format_markdown(brief: Brief, tz: ZoneInfo, brief_url: str = "") -> str:
     """Formats a Brief as Obsidian-friendly Markdown with YAML frontmatter."""
-    day = date.fromisoformat(brief.date)
-    short_date = f"{day.day} {day.strftime('%b %Y')}"
-    heading_date = f"{day.strftime('%a')} {short_date}"
-
-    sources: list[str] = []
-    for item in [*brief.stories, *brief.lines, *brief.reads]:
-        if item.source and item.source not in sources:
-            sources.append(item.source)
-
-    tags: list[str] = ["news-brief"]
-    for s in brief.stories:
-        for t in s.topics:
-            slug = _TAG_SLUG.sub("-", t.lower()).strip("-")
-            if slug and slug not in tags:
-                tags.append(slug)
-
-    fm = [
-        "---",
-        f"title: {json.dumps(f'Morning Brief — {short_date}', ensure_ascii=False)}",
-        f"date: {brief.date}",
-        f"issued: {json.dumps(brief.issued, ensure_ascii=False)}",
-        f"writer: {json.dumps(brief.writer or 'no model', ensure_ascii=False)}",
-        f"stories: {len(brief.stories)}",
-        f"lines: {len(brief.lines)}",
-        f"reads: {len(brief.reads)}",
-        f"candidates: {brief.candidates}",
-    ]
-    if sources:
-        fm.append("sources:")
-        fm.extend(f"  - {json.dumps(src, ensure_ascii=False)}" for src in sources)
-    fm.append("tags:")
-    fm.extend(f"  - {tag}" for tag in tags)
-    if brief_url:
-        fm.append(f"url: {json.dumps(f'{brief_url}/{brief.date}', ensure_ascii=False)}")
-    fm.append("---")
-
-    out = [
-        "\n".join(fm),
-        f"# Morning Brief — {heading_date}",
-        f"*Written by {brief.writer}.*" if brief.writer else "*The outlets’ own headlines (no model).*",
-    ]
-
-    if not brief.stories:
-        out.append("Nothing new since the last brief.")
-    else:
-        story_blocks = ["## Stories"]
-        for i, s in enumerate(brief.stories, 1):
-            lines = [f"### {i}. [{_md_escape(s.headline)}]({s.url}) — {s.label}"]
-            meta_parts: list[str] = []
-            if s.weight:
-                meta_parts.append(f"Weight {s.weight}/5")
-            if s.place:
-                meta_parts.append(s.place)
-            if s.topics:
-                meta_parts.append(", ".join(s.topics))
-            if s.published:
-                meta_parts.append(_when_local(s.published, tz))
-            if meta_parts:
-                lines.append(f"*{' · '.join(meta_parts)}*")
-            if s.summary:
-                lines.append("")
-                lines.append(s.summary)
-            if s.also:
-                also_links = ", ".join(f"[{_md_escape(a.label)}]({a.url})" for a in s.also)
-                lines.append("")
-                lines.append(f"*Also reported by* {also_links}")
-            story_blocks.append("\n".join(lines))
-        out.append("\n\n".join(story_blocks))
-
-    if brief.lines:
-        items = [f"- {x.text} ([{_md_escape(x.label)}]({x.url}))" for x in brief.lines]
-        out.append("## Also\n\n" + "\n".join(items))
-
-    if brief.reads:
-        heading = "## For the weekend" if day.weekday() >= 5 else "## For later"
-        items = [
-            f"- **[{_md_escape(r.headline)}]({r.url})** ({r.label})" + (f" — {r.note}" if r.note else "")
-            for r in brief.reads
-        ]
-        out.append(heading + "\n\n" + "\n".join(items))
-
-    if brief.failures:
-        notes = "\n".join(f"> - {f}" for f in brief.failures)
-        out.append("> [!warning] Run notes\n" + notes)
-
-    return "\n\n".join(out) + "\n"
+    return export.format_brief_markdown(brief, tz, brief_url)
 
 
 def _export(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
@@ -395,19 +318,48 @@ def _export(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
 
 
 def _audio(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
-    brief = store.load(args.date) if args.date else store.latest()
+    day = args.date or getattr(args, "date_opt", None)
+    as_json = bool(getattr(args, "json", False))
+    brief = store.load(day) if day else store.latest()
     if brief is None:
-        print(f"No brief for {args.date}." if args.date else "No brief yet.", file=sys.stderr)
+        msg = f"No brief for {day}." if day else "No brief yet."
+        print(msg, file=sys.stderr)
+        if as_json:
+            _print_json({"ok": False, "error": msg})
         return 1
     try:
         result = audio.generate_audio(brief, cfg, script_only=args.script_only, force=args.force)
-    except audio.AudioError as exc:
+    except (audio.AudioError, OSError) as exc:
         print(exc, file=sys.stderr)
+        if as_json:
+            _print_json({"ok": False, "error": str(exc)})
         return 1
     if args.script_only:
-        sys.stdout.write(result.script)
+        if as_json:
+            _print_json({
+                "ok": True,
+                "date": result.date,
+                "script": result.script,
+                "words": len(result.script.split()),
+                "duration_seconds": audio.estimate_duration_seconds(result.script),
+            })
+        else:
+            sys.stdout.write(result.script)
         return 0
     meta = result.meta or {}
+    if as_json:
+        _print_json({
+            "ok": True,
+            "date": result.date,
+            "audio_path": str(result.audio_path) if result.audio_path else "",
+            "meta_path": str(result.meta_path) if result.meta_path else "",
+            "skipped": result.skipped,
+            "bytes": int(meta.get("bytes", 0)),
+            "duration_seconds": int(meta.get("duration_seconds", 0)),
+            "format": meta.get("format", ""),
+            "voice": meta.get("voice", ""),
+        })
+        return 0
     dur = audio.format_itunes_duration(int(meta.get("duration_seconds", 0)))
     status = "already exists at" if result.skipped else "wrote"
     print(f"{result.date}: {status} {result.audio_path} ({meta.get('bytes', 0)} bytes, ~{dur})")
@@ -418,6 +370,8 @@ def _latest(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
     brief = store.latest()
     if brief is None:
         print("No brief yet.", file=sys.stderr)
+        if args.json:
+            _print_json({"ok": False, "error": "No brief yet."})
         return 1
     if args.json:
         _print_json(digest(brief, cfg.brief_url))
@@ -442,12 +396,20 @@ def start_scheduler(cfg: config.Config, store: Store, stop: threading.Event) -> 
 
 def _serve(cfg: config.Config, store: Store) -> int:
     stop = threading.Event()
+    done = threading.Event()
     httpd = server.serve(cfg, store)
     worker = start_scheduler(cfg, store, stop)
 
+    def _watch_shutdown() -> None:
+        stop.wait()
+        if not done.is_set():
+            httpd.shutdown()
+
+    watcher = threading.Thread(target=_watch_shutdown, daemon=True)
+    watcher.start()
+
     def shutdown(*_: object) -> None:
         stop.set()
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -458,8 +420,12 @@ def _serve(cfg: config.Config, store: Store) -> int:
     try:
         httpd.serve_forever()
     finally:
+        done.set()
         stop.set()
+        watcher.join(timeout=5)
         httpd.server_close()
+        if worker is not None:
+            worker.join(timeout=30)
     return 0
 
 
