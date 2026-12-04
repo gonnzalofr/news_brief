@@ -309,29 +309,33 @@ class BriefIndexTest(unittest.TestCase):
         self.assertEqual(self.index.sync(), 0)
         self.assertEqual(len(self.index.search("copper")), 1)
 
-        # Modify the file on disk (different content & size).
+        # Modify the file on disk via atomic replace (different content & size).
         b1_mod = _brief("2026-11-20", [_story("x1", "Lithium drops in Shanghai", topics=["Batteries"])])
-        p1.write_text(json.dumps(b1_mod.to_dict()), encoding="utf-8")
+        store_mod.atomic_write_text(p1, json.dumps(b1_mod.to_dict()))
         st = p1.stat()
         os.utime(p1, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        dst = self.store.briefs.stat()
+        os.utime(self.store.briefs, ns=(dst.st_atime_ns, dst.st_mtime_ns + 1_000_000_000))
 
         self.assertEqual(self.index.sync(), 1)
         self.assertEqual(self.index.search("copper"), [])
         self.assertEqual(len(self.index.search("lithium")), 1)
         self.assertEqual([t.slug for t in self.index.topics()], ["batteries"])
 
-        # Corrupt the file on disk: logged once, removed from index, not re-read on next sync.
+        # Corrupt the file on disk in place: forced sync logs once, removes from index, and does not re-read on next sync.
         p1.write_text("{broken json", encoding="utf-8")
         st = p1.stat()
         os.utime(p1, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
         with self.assertLogs("brief.store", level="WARNING"):
-            self.assertEqual(self.index.sync(), 1)
+            self.assertEqual(self.index.sync(force=True), 1)
         self.assertEqual(self.index.archive_entries(), [])
         with mock.patch.object(idx_mod, "load_brief_file", side_effect=AssertionError("skipped file should not be re-read")):
-            self.assertEqual(self.index.sync(), 0)
+            self.assertEqual(self.index.sync(force=True), 0)
 
         # Delete the file on disk -> cleaned up.
         p1.unlink()
+        dst = self.store.briefs.stat()
+        os.utime(self.store.briefs, ns=(dst.st_atime_ns, dst.st_mtime_ns + 2_000_000_000))
         self.assertEqual(self.index.sync(), 1)
         self.assertEqual(self.index.archive_entries(), [])
 
