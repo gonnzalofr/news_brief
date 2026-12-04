@@ -7,16 +7,19 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
+import threading
 from collections import Counter
 from datetime import date
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+from zoneinfo import ZoneInfo
 
 from . import audio, render, saved, syndication, weekly
 from .config import Config
@@ -27,7 +30,12 @@ from .store import _DATE, Store
 log = logging.getLogger(__name__)
 
 SOCKET_TIMEOUT = 15
+GZIP_MIN_BYTES = 256
+MAX_WORKERS = 64
+REQUEST_QUEUE_SIZE = 64
+AUDIO_ETAG_CACHE_MAX = 256
 PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'"
 
 _SCRIPT_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 _COMPRESSIBLE = frozenset({"application/json", "application/atom+xml", "application/feed+json", "application/rss+xml", "image/svg+xml"})
@@ -43,16 +51,16 @@ STATIC = {
     "/apple-touch-icon-precomposed.png": ("apple-touch-icon.png", "image/png"),
 }
 
-# Supplementary rules for search, topic index, topic timelines and 404 pages, using render.CSS custom properties.
+# Supplementary rules for search, topic index and topic timelines, injected into <head> via render._page(extra_css=...).
 _EXTRA_CSS = """
-<style>
 .search-form { display: flex; gap: 10px; margin-bottom: calc(var(--section) * 0.65); }
 .search-form input[type="search"] {
   flex: 1; min-width: 0; font: 400 var(--s-body)/1.3 var(--font-body); color: var(--ink);
   background: var(--bg); border: 0; border-bottom: 1px solid var(--ink); border-radius: 0;
   padding: 8px 4px; appearance: none;
 }
-.search-form input[type="search"]:focus { outline: none; border-bottom-color: var(--accent); }
+.search-form input[type="search"]:focus { border-bottom-color: var(--accent); }
+.search-form input[type="search"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .search-form button {
   font: 500 12px/1 var(--font-body); letter-spacing: 0.16em; text-transform: uppercase;
   color: var(--ink); background: none; border: 1px solid var(--line); border-radius: 2px;
@@ -60,7 +68,7 @@ _EXTRA_CSS = """
 }
 .search-form button:hover { border-color: var(--ink); }
 .search-form button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.search-meta { font-style: italic; font-size: var(--s-meta); color: var(--muted); margin: 0 0 12px; }
+.search-meta { font-family: var(--font-display); font-style: italic; font-weight: 400; font-size: var(--s-meta); color: var(--muted); margin: 0 0 12px; }
 .topic-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ink); }
 .topic-list li a {
   display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px 18px; align-items: baseline;
@@ -78,10 +86,17 @@ _EXTRA_CSS = """
 .topic-chips a { color: var(--accent); text-decoration: none; }
 .topic-chips a:hover { text-decoration: underline; }
 @media (max-width: 560px) {
+  :root { --num-col: 68px; }
   .topic-list li a { grid-template-columns: minmax(0, 1fr) auto; }
   .topic-list .tdate { grid-column: 1 / -1; }
 }
-</style>
+@media (max-width: 560px), (pointer: coarse) {
+  .search-form input[type="search"], .search-form button { min-height: 40px; }
+  .topic-chips a { display: inline-flex; align-items: center; min-height: 40px; }
+}
+@media print {
+  .search-form { display: none !important; }
+}
 """
 
 
@@ -126,9 +141,6 @@ def build_csp(tweaks: bool = False) -> str:
         "form-action 'self'; "
         "frame-ancestors 'none'"
     )
-
-
-CSP = build_csp(False)
 
 
 def _etag(data: bytes) -> str:
@@ -180,17 +192,9 @@ def _accepts_gzip(header: str | None) -> bool:
     return bool(wildcard_q and wildcard_q > 0)
 
 
-def _safe_href(url: str) -> str:
-    scheme = urlsplit(url).scheme.lower()
-    if scheme in {"http", "https"} or url.startswith("/"):
-        return render.e(url)
-    return "#"
-
-
 def _short_date(day_str: str, with_year: bool = False) -> str:
     try:
-        d = date.fromisoformat(day_str)
-        return f"{d.day} {d.strftime('%b %Y')}" if with_year else f"{d.day} {d.strftime('%b')}"
+        return render.short_date(date.fromisoformat(day_str), with_year=with_year)
     except ValueError:
         return day_str
 
@@ -200,10 +204,11 @@ def _topic_links(topics: tuple[str, ...]) -> str:
     for t in topics:
         slug = slugify(t)
         if slug:
-            links.append(f'<span><a href="/topic/{render.e(slug)}">{render.e(t)}</a></span>')
+            links.append(f'<a href="/topic/{render.e(slug)}">{render.e(t)}</a>')
         else:
             links.append(f"<span>{render.e(t)}</span>")
-    return f'<span class="topics">{"".join(links)}</span>' if links else ""
+    sep = '<span class="sep" aria-hidden="true">·</span>'
+    return f'<span class="topics">{sep.join(links)}</span>' if links else ""
 
 
 def _search_page(query: str, hits: list[SearchHit], top_topics: list[TopicSummary], tweaks: bool) -> str:
@@ -216,7 +221,7 @@ def _search_page(query: str, hits: list[SearchHit], top_topics: list[TopicSummar
     )
     if query:
         if hits:
-            count_line = f'<p class="search-meta">{len(hits)} result{"s" if len(hits) != 1 else ""} for “{e(query)}”</p>'
+            count_line = f'<h2 class="search-meta">{len(hits)} result{"s" if len(hits) != 1 else ""} for “{e(query)}”</h2>'
             rows = []
             for h in hits:
                 anchor = f"/{e(h.date)}#s{h.pos}" if h.kind == "story" else f"/{e(h.date)}"
@@ -231,7 +236,7 @@ def _search_page(query: str, hits: list[SearchHit], top_topics: list[TopicSummar
                 body_p = f"<p>{e(h.body)}</p>" if h.body else ""
                 rows.append(
                     f'<article class="item"><div class="no"><a href="{anchor}">{e(_short_date(h.date))}</a>{kind_badge}</div>'
-                    f'<div><h3><a href="{_safe_href(h.url)}" target="_blank" rel="noopener">{e(h.headline)}</a>'
+                    f"<div><h3>{render._ext_link(h.url, h.headline)}"
                     f"{render.src(h.label, h.access)}</h3>{body_p}{rel_html}</div></article>"
                 )
             content = f'{count_line}<div class="idx">{"".join(rows)}</div>'
@@ -245,16 +250,13 @@ def _search_page(query: str, hits: list[SearchHit], top_topics: list[TopicSummar
         content = f'<p class="empty">Search across every brief’s stories, summaries, lines, reads and outlets.</p>{chips}'
 
     body = (
-        f'{_EXTRA_CSS}<main class="sheet">'
+        '<main class="sheet" id="content">'
         '<header class="plate"><div class="k">Archive</div><h1 class="n">Search</h1></header>'
         f"{form}{content}"
-        '<footer class="foot"><nav>'
-        '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/weekly">Weekly</a><a href="/topics">Topics</a><a href="/feed.xml">Atom</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav("/search")}</footer></main>'
     )
     title = f"Search: {query} · Morning Brief" if query else "Search · Morning Brief"
-    return render._page(title, body, tweaks)
+    return render._page(title, body, tweaks, extra_css=_EXTRA_CSS)
 
 
 def _topics_page(topics: list[TopicSummary], tweaks: bool) -> str:
@@ -273,17 +275,14 @@ def _topics_page(topics: list[TopicSummary], tweaks: bool) -> str:
     else:
         content = '<p class="empty">No topics indexed yet.</p>'
     body = (
-        f'{_EXTRA_CSS}<main class="sheet">'
+        '<main class="sheet" id="content">'
         f'<header class="plate"><div class="k">Index</div><h1 class="n">Topics</h1>'
         + (f'<div class="by">{e(by)}</div>' if by else "")
         + "</header>"
         f"{content}"
-        '<footer class="foot"><nav>'
-        '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/weekly">Weekly</a><a href="/search">Search</a><a href="/feed.xml">Atom</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav("/topics")}</footer></main>'
     )
-    return render._page("Topics · Morning Brief", body, tweaks)
+    return render._page("Topics · Morning Brief", body, tweaks, extra_css=_EXTRA_CSS)
 
 
 def _topic_page(slug: str, entries: list[TopicEntry], tweaks: bool) -> str:
@@ -308,33 +307,62 @@ def _topic_page(slug: str, entries: list[TopicEntry], tweaks: bool) -> str:
         rows.append(
             f'<article class="item"><div class="no"><a href="{anchor}">{e(_short_date(item.date))}</a>'
             f"{render.meter(item.weight)}</div>"
-            f'<div><h3><a href="{_safe_href(item.url)}" target="_blank" rel="noopener">{e(item.headline)}</a>'
+            f"<div><h3>{render._ext_link(item.url, item.headline)}"
             f'{render.src(item.label, item.access)}</h3>{summary_p}<div class="rel">{"".join(rel_parts)}</div></div></article>'
         )
     body = (
-        f'{_EXTRA_CSS}<main class="sheet">'
+        '<main class="sheet" id="content">'
         f'<header class="plate"><div class="k">Topic</div><h1 class="n">{e(name)}</h1>'
         f'<div class="by">{e(by)}</div></header>'
+        '<h2 class="search-meta">Timeline</h2>'
         f'<div class="idx">{"".join(rows)}</div>'
-        '<footer class="foot"><nav>'
-        '<a href="/topics">All topics</a><a href="/search">Search</a>'
-        '<a href="/weekly">Weekly</a><a href="/archive">All briefs</a><a href="/">Latest brief</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav()}</footer></main>'
     )
-    return render._page(f"{name} · Morning Brief", body, tweaks)
+    return render._page(f"{name} · Morning Brief", body, tweaks, extra_css=_EXTRA_CSS)
 
 
 def _not_found_page(tweaks: bool) -> str:
     body = (
-        '<main class="sheet">'
+        '<main class="sheet" id="content">'
         '<header class="plate"><div class="k">404</div><h1 class="n">Not found</h1></header>'
         '<p class="empty">Nothing at this address.</p>'
-        '<footer class="foot"><nav>'
-        '<a href="/">Latest brief</a><a href="/archive">All briefs</a>'
-        '<a href="/weekly">Weekly</a><a href="/search">Search</a><a href="/topics">Topics</a>'
-        "</nav></footer></main>"
+        f'<footer class="foot">{render.footer_nav()}</footer></main>'
     )
     return render._page("Not found · Morning Brief", body, tweaks)
+
+
+def _format_brief_markdown(brief: Brief, tz: ZoneInfo, brief_url: str) -> str:
+    """Format a brief as canonical Markdown (using brief.export when present, else saved.format_obsidian_brief)."""
+    try:
+        from . import export as _export  # type: ignore[attr-defined]
+
+        fn = getattr(_export, "format_brief_markdown", None)
+        if callable(fn):
+            return fn(brief, tz, brief_url)
+    except ImportError:
+        pass
+    return saved.format_obsidian_brief(brief, tz, brief_url)
+
+
+def _request_base_url(headers: object, configured_url: str) -> str:
+    """Return configured base URL, or safely derive an absolute base URL from request Host/X-Forwarded-Proto."""
+    if configured_url:
+        return configured_url
+    host = (headers.get("Host") or "").strip()  # type: ignore[attr-defined]
+    if not host or any(ch in host for ch in "/@\\ \t\r\n"):
+        return ""
+    raw_proto = (headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()  # type: ignore[attr-defined]
+    proto = raw_proto if raw_proto in {"http", "https"} else "http"
+    candidate = render.safe_url(f"{proto}://{host}")
+    if not candidate:
+        return ""
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+        return ""
+    return candidate.rstrip("/")
 
 
 def _load_static_cache() -> dict[str, tuple[bytes, str, str, bytes | None]]:
@@ -346,7 +374,7 @@ def _load_static_cache() -> dict[str, tuple[bytes, str, str, bytes | None]]:
         except OSError as exc:
             log.warning("Could not preload static asset %s: %s", path, exc)
             continue
-        gz = gzip.compress(raw, compresslevel=6) if _is_compressible(ctype) else None
+        gz = gzip.compress(raw, compresslevel=6) if (_is_compressible(ctype) and len(raw) >= GZIP_MIN_BYTES) else None
         cache[route] = (raw, ctype, _etag(raw), gz)
     return cache
 
@@ -356,6 +384,41 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
     csp_header = build_csp(cfg.tweaks)
     not_found_html = _not_found_page(cfg.tweaks).encode("utf-8")
     saved_store = saved.SavedStore(store.root)
+    audio_etag_lock = threading.Lock()
+    audio_etag_cache: dict[tuple[str, int, int], str] = {}
+    podcast_accepts_base = "base_url" in inspect.signature(audio.podcast_feed).parameters
+
+    def _get_audio_etag(file_path: Path, fh: object, st: os.stat_result) -> str:
+        key = (str(file_path), st.st_mtime_ns, st.st_size)
+        with audio_etag_lock:
+            cached = audio_etag_cache.get(key)
+        if cached is not None:
+            return cached
+        etag: str | None = None
+        parsed_name = audio.parse_audio_filename(file_path.name)
+        if parsed_name is not None:
+            day, _ = parsed_name
+            meta = audio.load_meta(cfg.data_dir, day)
+            if meta is not None:
+                cand = meta.get("etag")
+                meta_bytes = meta.get("bytes")
+                meta_file = meta.get("filename")
+                if (
+                    isinstance(cand, str)
+                    and len(cand) >= 3
+                    and cand.startswith('"')
+                    and cand.endswith('"')
+                    and meta_bytes == st.st_size
+                    and (meta_file is None or meta_file == file_path.name)
+                ):
+                    etag = cand
+        if etag is None:
+            etag = audio.stream_etag(fh)
+        with audio_etag_lock:
+            if len(audio_etag_cache) >= AUDIO_ETAG_CACHE_MAX:
+                audio_etag_cache.clear()
+            audio_etag_cache[key] = etag
+        return etag
 
     # Sync the SQLite FTS5 sidecar index once on server startup.
     try:
@@ -377,8 +440,35 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Permissions-Policy", PERMISSIONS_POLICY)
-            if ctype.startswith("text/html"):
+            base_type = ctype.split(";", 1)[0].strip().lower()
+            if base_type == "text/html":
                 self.send_header("Content-Security-Policy", csp_header)
+            elif base_type == "image/svg+xml":
+                self.send_header("Content-Security-Policy", SVG_CSP)
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            try:
+                shortmsg = HTTPStatus(code).phrase
+            except ValueError:
+                shortmsg = "Error"
+            self.log_error("code %d, message %s", code, message or shortmsg)
+            self.close_connection = True
+            self._sent = True
+            body = f"{code} {shortmsg}\n".encode("utf-8")
+            ctype = "text/plain; charset=utf-8"
+            self.send_response(code, shortmsg)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._security_headers(ctype)
+            self.end_headers()
+            if self.command != "HEAD" and code >= 200 and code not in (
+                HTTPStatus.NO_CONTENT,
+                HTTPStatus.RESET_CONTENT,
+                HTTPStatus.NOT_MODIFIED,
+            ):
+                self.wfile.write(body)
 
         def _send(
             self,
@@ -389,6 +479,7 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             etag: str | None = None,
             precompressed: bytes | None = None,
             close_conn: bool = False,
+            extra_headers: dict[str, str] | None = None,
         ) -> None:
             data = body.encode("utf-8") if isinstance(body, str) else body
             compressible = _is_compressible(ctype)
@@ -402,11 +493,14 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", cache)
                 if compressible:
                     self.send_header("Vary", "Accept-Encoding")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
                 self._security_headers(ctype)
                 self.end_headers()
                 return
 
-            use_gzip = compressible and len(data) > 0 and _accepts_gzip(self.headers.get("Accept-Encoding"))
+            use_gzip = compressible and len(data) >= GZIP_MIN_BYTES and _accepts_gzip(self.headers.get("Accept-Encoding"))
             if use_gzip:
                 payload = precompressed if precompressed is not None else gzip.compress(data, compresslevel=6)
             else:
@@ -427,6 +521,9 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Vary", "Accept-Encoding")
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self._security_headers(ctype)
             self.end_headers()
             if self.command != "HEAD":
@@ -462,8 +559,9 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 return
             with fh:
                 try:
-                    total = os.fstat(fh.fileno()).st_size
-                    etag = audio.stream_etag(fh)
+                    st = os.fstat(fh.fileno())
+                    total = st.st_size
+                    etag = _get_audio_etag(file_path, fh, st)
                 except OSError:
                     self._not_found()
                     return
@@ -521,6 +619,8 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+                if remaining > 0:
+                    self.close_connection = True
 
         def _brief(self, day: str, dates: list[str] | None = None) -> None:
             brief = store.load(day)
@@ -546,7 +646,17 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
             return out
 
         def _dispatch(self) -> None:
-            parsed = urlsplit(self.path)
+            if self.path.startswith("//"):
+                self._not_found()
+                return
+            try:
+                parsed = urlsplit(self.path)
+            except ValueError:
+                self._not_found()
+                return
+            if parsed.netloc or parsed.path.startswith("//"):
+                self._not_found()
+                return
             path = parsed.path.rstrip("/") or "/"
 
             if path in static_cache:
@@ -593,6 +703,16 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                     )
                 return
 
+            if path.startswith("/api/brief/") and path.endswith(".md"):
+                day = path[len("/api/brief/") : -len(".md")]
+                brief = store.load(day)
+                if brief is None:
+                    self._send(HTTPStatus.NOT_FOUND, json.dumps({"error": "brief not found"}), "application/json", cache="no-store")
+                else:
+                    md = _format_brief_markdown(brief, cfg.tz, cfg.brief_url)
+                    self._send(HTTPStatus.OK, md, "text/markdown; charset=utf-8")
+                return
+
             if path == "/api/weekly/latest.json" or (path.startswith("/api/weekly/") and path.endswith(".json")):
                 target = None if path == "/api/weekly/latest.json" else unquote(path[len("/api/weekly/") : -len(".json")])
                 payload = weekly.api_payload(store, target, cfg.brief_url)
@@ -623,7 +743,11 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/podcast.xml":
-                xml_bytes = audio.podcast_feed(cfg.data_dir, store=store, base_url=cfg.brief_url)
+                base_url = _request_base_url(self.headers, cfg.brief_url)
+                if podcast_accepts_base:
+                    xml_bytes = audio.podcast_feed(cfg.data_dir, store=store, base_url=base_url)
+                else:
+                    xml_bytes = audio.podcast_feed(cfg.data_dir, store=store)
                 self._send(HTTPStatus.OK, xml_bytes, "application/rss+xml; charset=utf-8")
                 return
 
@@ -698,22 +822,98 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
         def do_HEAD(self) -> None:  # noqa: N802
             self.do_GET()
 
-        def _handle_mutation(self, method: str) -> None:
+        def _allow_for_path(self, path: str) -> str:
+            if path == "/api/saved" or path.startswith("/api/saved/"):
+                return "GET, HEAD, POST, PATCH, DELETE"
+            return "GET, HEAD"
+
+        def _method_not_allowed(self) -> None:
             self._sent = False
             try:
                 parsed = urlsplit(self.path)
+                path = parsed.path.rstrip("/") or "/"
+            except ValueError:
+                path = "/"
+            self._send(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                json.dumps({"error": "method not allowed"}),
+                "application/json",
+                cache="no-store",
+                close_conn=True,
+                extra_headers={"Allow": self._allow_for_path(path)},
+            )
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def do_TRACE(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def _handle_mutation(self, method: str) -> None:
+            self._sent = False
+            try:
+                if self.headers.get("Transfer-Encoding"):
+                    self._send(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        json.dumps({"error": "transfer-encoding not supported"}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                    )
+                    return
+                if self.path.startswith("//"):
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        json.dumps({"error": "not found"}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                    )
+                    return
+                try:
+                    parsed = urlsplit(self.path)
+                except ValueError:
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        json.dumps({"error": "not found"}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                    )
+                    return
+                if parsed.netloc or parsed.path.startswith("//"):
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        json.dumps({"error": "not found"}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                    )
+                    return
                 path = parsed.path.rstrip("/") or "/"
                 resp = saved.dispatch_mutation(method, path, self.headers, self.rfile, cfg, saved_store)
                 if resp is None:
                     self._drain_small_body()
                     status = HTTPStatus.NOT_FOUND if path.startswith("/api/") else HTTPStatus.METHOD_NOT_ALLOWED
                     err = "not found" if status == HTTPStatus.NOT_FOUND else "method not allowed"
-                    self._send(status, json.dumps({"error": err}), "application/json", cache="no-store", close_conn=True)
+                    extra = {"Allow": self._allow_for_path(path)} if status == HTTPStatus.METHOD_NOT_ALLOWED else None
+                    self._send(
+                        status,
+                        json.dumps({"error": err}),
+                        "application/json",
+                        cache="no-store",
+                        close_conn=True,
+                        extra_headers=extra,
+                    )
                     return
                 status, body, ctype, cache, close_conn = resp
                 if close_conn:
                     self._drain_small_body()
-                self._send(status, body, ctype, cache=cache, close_conn=close_conn)
+                extra = {"Allow": self._allow_for_path(path)} if status == HTTPStatus.METHOD_NOT_ALLOWED else None
+                self._send(status, body, ctype, cache=cache, close_conn=close_conn, extra_headers=extra)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
             except Exception:
@@ -765,11 +965,10 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
                             HTTPStatus.INTERNAL_SERVER_ERROR,
                             render._page(
                                 "Error · Morning Brief",
-                                '<main class="sheet"><header class="plate"><div class="k">500</div>'
+                                '<main class="sheet" id="content"><header class="plate"><div class="k">500</div>'
                                 '<h1 class="n">Something went wrong</h1></header>'
                                 '<p class="empty">Could not load this page just now.</p>'
-                                '<footer class="foot"><nav><a href="/">Latest brief</a>'
-                                '<a href="/archive">All briefs</a></nav></footer></main>',
+                                f'<footer class="foot">{render.footer_nav()}</footer></main>',
                                 cfg.tweaks,
                             ),
                             cache="no-store",
@@ -780,7 +979,28 @@ def make_handler(cfg: Config, store: Store) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    request_queue_size = REQUEST_QUEUE_SIZE
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], max_workers: int = MAX_WORKERS):
+        self._sem = threading.Semaphore(max_workers)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: object, client_address: object) -> None:
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)  # type: ignore[arg-type]
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)  # type: ignore[arg-type]
+        finally:
+            self._sem.release()
+
+
 def serve(cfg: Config, store: Store) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(cfg, store))
-    httpd.daemon_threads = True
-    return httpd
+    return _BoundedHTTPServer((cfg.host, cfg.port), make_handler(cfg, store))

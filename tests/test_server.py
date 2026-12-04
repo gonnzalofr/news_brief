@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import re
+import socket
 import tempfile
 import threading
 import unittest
@@ -170,10 +171,14 @@ class ServerRoutesAndHardeningTest(_ServerBase):
         # Line & Read search
         status, _, _, body = self.request("GET", "/search?q=Bayer")
         self.assertEqual(status, 200)
-        self.assertIn("Bayer", body.decode("utf-8"))
-        status, _, _, body = self.request("GET", "/search?q=Martin+Wolf")
+        bayer_html = body.decode("utf-8")
+        self.assertNotIn("No results", bayer_html)
+        self.assertIn("Bayer", bayer_html)
+        status, _, _, body = self.request("GET", "/search?q=ProPublica")
         self.assertEqual(status, 200)
-        self.assertIn("Martin Wolf", body.decode("utf-8"))
+        pp_html = body.decode("utf-8")
+        self.assertNotIn("No results", pp_html)
+        self.assertIn("Who pays when private water utilities run dry", pp_html)
 
         # Tricky FTS5 punctuation never 500s
         status, _, _, body = self.request("GET", "/search?q=NOT+%28foo%3Abar%29*+---+%22unclosed")
@@ -414,11 +419,17 @@ class ServerRoutesAndHardeningTest(_ServerBase):
                 self.assertEqual((status, bhead), (200, b""), p)
                 self.assertGreater(int(hhead["Content-Length"]), 0, p)
 
-            # 9) Gzip works on Atom, JSON Feed, and JSON API too
-            for p in ("/feed.xml", "/feed.json", "/api/status.json"):
+            # 9) Gzip works on Atom, JSON Feed, and larger JSON API responses (>= 256 bytes)
+            for p in ("/feed.xml", "/feed.json", "/api/latest.json"):
                 status, _, hg, bg = self.request("GET", p, headers={"Accept-Encoding": "gzip"}, conn=conn)
                 self.assertEqual((status, hg.get("Content-Encoding")), (200, "gzip"), p)
                 self.assertGreater(len(gzip.decompress(bg)), 0, p)
+
+            # 10) Tiny JSON bodies (< 256 bytes) are NOT gzipped
+            status, _, htiny, btiny = self.request("GET", "/api/unknown", headers={"Accept-Encoding": "gzip"}, conn=conn)
+            self.assertEqual(status, 404)
+            self.assertNotIn("Content-Encoding", htiny)
+            self.assertEqual(json.loads(btiny), {"error": "not found"})
         finally:
             conn.close()
 
@@ -445,7 +456,7 @@ class ServerRoutesAndHardeningTest(_ServerBase):
 
     def test_security_headers_and_strict_sha256_csp(self):
         self._seed()
-        for path in ("/", "/archive", "/search?q=Energy", "/topics", "/topic/energy", "/missing-page"):
+        for path in ("/", "/archive", "/search?q=Energy", "/topics", "/topic/energy", "/saved", "/weekly", "/missing-page"):
             status, _, headers, body = self.request("GET", path)
             self.assertIn(status, (200, 404), path)
             self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
@@ -491,6 +502,276 @@ class ServerRoutesAndHardeningTest(_ServerBase):
                 status, _, headers, body = self.request("GET", "/api/latest.json")
             self.assertEqual((status, headers["Content-Type"]), (500, "application/json"))
             self.assertEqual(json.loads(body), {"error": "internal server error"})
+
+    def test_safe_href_and_dead_csp_removed_and_unsafe_urls_blocked(self):
+        self.assertFalse(hasattr(server, "_safe_href"))
+        self.assertFalse(hasattr(server, "CSP"))
+
+        bad_brief = Brief(
+            date="2026-11-25",
+            issued="2026-11-25T07:00:00+01:00",
+            window_start="2026-11-25T00:00:00+01:00",
+            window_end="2026-11-25T07:00:00+01:00",
+            candidates=10,
+            stories=[
+                Story(
+                    id="u-1",
+                    url="//evil.example/proto-rel",
+                    headline="ProtoRel Headline",
+                    summary="Protocol relative link test.",
+                    weight=5,
+                    topics=["Security", "Web"],
+                    place="London",
+                    published="2026-11-25T05:00:00+00:00",
+                    source="BBC",
+                    access="free",
+                ),
+                Story(
+                    id="u-2",
+                    url="http://[bad",
+                    headline="MalformedIPv6 Headline",
+                    summary="Malformed IPv6 link test.",
+                    weight=4,
+                    topics=["Security"],
+                    place="Paris",
+                    published="2026-11-25T04:00:00+00:00",
+                    source="DW",
+                    access="free",
+                ),
+            ],
+            lines=[],
+            reads=[],
+            writer="claude",
+            failures=[],
+        )
+        self.store.save(bad_brief)
+
+        for path in ("/search?q=Headline", "/topic/security"):
+            status, _, _, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            html = body.decode("utf-8")
+            self.assertIn("ProtoRel Headline", html)
+            self.assertIn("MalformedIPv6 Headline", html)
+            self.assertNotIn('href="//evil.example', html)
+            self.assertNotIn('href="http://[bad', html)
+
+    def test_hardened_send_error_405_transfer_encoding_and_double_slash_paths(self):
+        # 1) Unknown / malformed HTTP method via raw socket -> hardened send_error with security headers & no token reflection
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(b"TRACE<script> / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        text = raw.decode("utf-8", errors="replace")
+        self.assertIn("X-Content-Type-Options: nosniff", text)
+        self.assertIn("X-Frame-Options: DENY", text)
+        self.assertIn("Referrer-Policy: no-referrer", text)
+        self.assertIn("Connection: close", text)
+        self.assertNotIn("<script>", text)
+
+        # 2) OPTIONS and PUT -> 405 with Allow header, security headers, Connection: close
+        for method in ("OPTIONS", "PUT"):
+            status, _, headers, _ = self.request(method, "/")
+            self.assertEqual(status, 405, method)
+            self.assertIn("GET", headers.get("Allow", ""))
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(headers.get("Connection"), "close")
+
+        status, _, headers, _ = self.request("OPTIONS", "/api/saved")
+        self.assertEqual(status, 405)
+        self.assertIn("POST", headers.get("Allow", ""))
+
+        # 3) Transfer-Encoding on mutation rejected cleanly with Connection: close
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /api/saved HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"\r\n"
+                b'10\r\n{"url":"http://a"}\r\n0\r\n\r\n'
+            )
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        resp_text = raw.decode("utf-8", errors="replace")
+        self.assertTrue(resp_text.startswith(("HTTP/1.1 501", "HTTP/1.1 400")), resp_text[:120])
+        self.assertIn("Connection: close", resp_text)
+
+        # 4) Leading // path -> 404
+        status, _, _, _ = self.request("GET", "//evil.example/path")
+        self.assertEqual(status, 404)
+
+    def test_accessibility_id_content_heading_hierarchy_head_css_nav_and_topic_separators(self):
+        self._seed()
+        for path in ("/", "/archive", "/search", "/search?q=Nvidia", "/topics", "/topic/energy", "/does-not-exist"):
+            status, _, _, body = self.request("GET", path)
+            self.assertIn(status, (200, 404), path)
+            html = body.decode("utf-8")
+            head, body_html = html.split("</head>", 1)
+            self.assertIn('id="content"', body_html, path)
+            self.assertIn('<nav aria-label="Brief navigation">', body_html, path)
+            self.assertNotIn("<style>", body_html, f"unexpected <style> inside <body> on {path}")
+            self.assertIn('<link rel="alternate" type="application/atom+xml"', head, path)
+
+        # 500 error page also includes id="content" and unified footer nav
+        with mock.patch.object(self.store, "archive_entries", side_effect=RuntimeError("boom")):
+            with self.assertLogs("brief.server", level="ERROR"):
+                status, _, _, body = self.request("GET", "/archive")
+            self.assertEqual(status, 500)
+            html500 = body.decode("utf-8")
+            self.assertIn('id="content"', html500)
+            self.assertIn('<nav aria-label="Brief navigation">', html500)
+
+        # Heading hierarchy: h2 appears before h3 on /search results and /topic/<slug>
+        for path in ("/search?q=Nvidia", "/topic/energy"):
+            _, _, _, body = self.request("GET", path)
+            html = body.decode("utf-8")
+            self.assertIn("<h2", html, path)
+            self.assertLess(html.index("<h2"), html.index("<h3"), path)
+
+        # Multi-topic links separated by ·
+        sep_html = server._topic_links(("Climate", "Energy", "EU"))
+        self.assertEqual(sep_html.count('<span class="sep" aria-hidden="true">·</span>'), 2)
+
+        # _EXTRA_CSS accessibility rules
+        self.assertNotIn("<style>", server._EXTRA_CSS)
+        self.assertNotIn("outline: none", server._EXTRA_CSS)
+        self.assertIn("@media print", server._EXTRA_CSS)
+        self.assertIn(".search-form", server._EXTRA_CSS.split("@media print", 1)[1])
+        self.assertIn("--num-col: 68px", server._EXTRA_CSS)
+
+    def test_svg_csp_bounded_server_audio_etag_cache_and_markdown_api(self):
+        self._seed()
+
+        # SVG CSP header on /favicon.svg
+        status, _, headers, _ = self.request("GET", "/favicon.svg")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Security-Policy"), "default-src 'none'; style-src 'unsafe-inline'")
+
+        # Bounded concurrency server configuration
+        self.assertEqual(self.httpd.request_queue_size, 64)
+        self.assertIsInstance(self.httpd._sem, threading.Semaphore)
+
+        # Audio ETag cache avoids repeated hashing across Range requests
+        adir = Path(self.tmp.name) / "audio"
+        adir.mkdir(parents=True, exist_ok=True)
+        audio_bytes = b"ID3" + (b"ABCDEFGH" * 20)
+        (adir / "2026-11-22.mp3").write_bytes(audio_bytes)
+        from brief import audio as audio_mod
+
+        with mock.patch.object(audio_mod, "stream_etag", wraps=audio_mod.stream_etag) as spy:
+            s1, _, h1, _ = self.request("GET", "/audio/2026-11-22.mp3", headers={"Range": "bytes=0-15"})
+            s2, _, h2, _ = self.request("GET", "/audio/2026-11-22.mp3", headers={"Range": "bytes=16-31"})
+            self.assertEqual((s1, s2), (206, 206))
+            self.assertEqual(h1["ETag"], h2["ETag"])
+            self.assertEqual(spy.call_count, 1)
+
+        # Sidecar "etag" preferred when valid without calling stream_etag at all
+        (adir / "2026-11-21.mp3").write_bytes(audio_bytes)
+        (adir / "2026-11-21.json").write_text(
+            json.dumps({
+                "date": "2026-11-21",
+                "format": "mp3",
+                "filename": "2026-11-21.mp3",
+                "bytes": len(audio_bytes),
+                "etag": '"sidecaretag1234567890abcd"',
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(audio_mod, "stream_etag", side_effect=AssertionError("should use sidecar etag")):
+            s3, _, h3, _ = self.request("GET", "/audio/2026-11-21.mp3", headers={"Range": "bytes=0-7"})
+            self.assertEqual(s3, 206)
+            self.assertEqual(h3["ETag"], '"sidecaretag1234567890abcd"')
+
+        # Truncated audio stream sets close_connection = True so keep-alive never desyncs
+        handler_cls = server.make_handler(self.cfg, self.store)
+        h = handler_cls.__new__(handler_cls)
+        h.command = "GET"
+        h.headers = {}
+        h.close_connection = False
+        h._sent = False
+        h.wfile = mock.MagicMock()
+        h.send_response = mock.MagicMock()
+        h.send_header = mock.MagicMock()
+        h.end_headers = mock.MagicMock()
+
+        class _TruncatedFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def fileno(self):
+                return 0
+
+            def seek(self, _pos):
+                return 0
+
+            def read(self, _n):
+                return b""  # EOF before expected st_size
+
+        fake_st = mock.Mock(st_size=100, st_mtime_ns=123456)
+        with (
+            mock.patch("builtins.open", return_value=_TruncatedFile()),
+            mock.patch("os.fstat", return_value=fake_st),
+            mock.patch.object(audio_mod, "stream_etag", return_value='"truncetag"'),
+        ):
+            h._send_audio(adir / "2026-11-22.mp3", "audio/mpeg")
+        self.assertTrue(h.close_connection)
+
+        # GET /api/brief/<YYYY-MM-DD>.md returns canonical Obsidian Markdown
+        status, _, headers, body = self.request("GET", "/api/brief/2026-11-22.md")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/markdown; charset=utf-8")
+        md = body.decode("utf-8")
+        self.assertTrue(md.startswith("---\n"))
+        self.assertIn("# Morning Brief", md)
+        self.assertIn("## Stories", md)
+        self.assertIn("## Also", md)
+        self.assertIn("## For the weekend", md)
+
+        for bad in ("/api/brief/2020-01-01.md", "/api/brief/not-a-date.md"):
+            s, _, h, b = self.request("GET", bad)
+            self.assertEqual((s, h["Content-Type"]), (404, "application/json"))
+            self.assertIn("error", json.loads(b))
+
+    def test_podcast_feed_derives_base_url_from_request_host_when_brief_url_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_url_cfg = cfg(tmp, HOST="127.0.0.1", PORT="0", BRIEF_MODE="external", BRIEF_URL="")
+            st = Store(no_url_cfg.data_dir)
+            st.save(_sample_brief("2026-11-22"))
+            adir = Path(tmp) / "audio"
+            adir.mkdir(parents=True, exist_ok=True)
+            (adir / "2026-11-22.mp3").write_bytes(b"ID3fake-podcast-bytes")
+            httpd = server.serve(no_url_cfg, st)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/podcast.xml", headers={"Host": "brief.lan:8080", "X-Forwarded-Proto": "https"})
+                    resp = conn.getresponse()
+                    xml_bytes = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    root = ET.fromstring(xml_bytes)
+                    enc = root.find("channel/item/enclosure")
+                    self.assertIsNotNone(enc)
+                    self.assertEqual(enc.attrib["url"], "https://brief.lan:8080/audio/2026-11-22.mp3")
+                finally:
+                    conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=5)
 
 
 class ServerTweaksCspTest(_ServerBase):
