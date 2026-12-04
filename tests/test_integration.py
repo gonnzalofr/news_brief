@@ -382,23 +382,36 @@ class TtsAutoHookTest(unittest.TestCase):
             job.publish(c_no_url, self.store, self.brief, push=False, now=self.now)
         mock_gen.assert_not_called()
 
-    def test_tts_auto_failure_is_non_fatal_and_does_not_block_delivery(self):
-        c = cfg(self.tmp.name, TTS_URL="https://tts.example/v1/audio/speech", TTS_AUTO="1")
+    def test_tts_auto_failure_is_non_fatal_and_scrubs_secrets(self):
+        c = cfg(
+            self.tmp.name,
+            TTS_URL="https://user:super-tts-pass@tts.example/v1/audio/speech?key=secret-query-99",
+            TTS_API_KEY="tts-secret-token-xyz",
+            TTS_AUTO="1",
+        )
         sent: list[str] = []
 
         def fake_send(url, token, title, body, **kw):
             sent.append(title)
             return True
 
+        err_msg = (
+            "TTS failed for https://user:super-tts-pass@tts.example/v1/audio/speech?key=secret-query-99 "
+            "with Bearer tts-secret-token-xyz"
+        )
         with (
-            mock.patch.object(audio, "generate_audio", side_effect=audio.AudioError("TTS offline")),
-            self.assertLogs("brief.job", level="ERROR"),
+            mock.patch.object(audio, "generate_audio", side_effect=audio.AudioError(err_msg)),
+            self.assertLogs("brief.job", level="ERROR") as logs,
         ):
             pushed = job.publish(c, self.store, self.brief, push=True, send=fake_send, now=self.now)
         self.assertTrue(pushed)
         self.assertEqual(len(sent), 1)
         self.assertIsNotNone(self.store.load("2026-11-22"))
         self.assertEqual(self.store.state().get("last_success"), self.brief.issued)
+        joined = "\n".join(logs.output)
+        self.assertNotIn("tts-secret-token-xyz", joined)
+        self.assertNotIn("secret-query-99", joined)
+        self.assertNotIn("super-tts-pass", joined)
 
     def test_tts_auto_also_runs_via_external_ingest(self):
         c = cfg(self.tmp.name, BRIEF_MODE="external", TTS_URL="https://tts.example/v1/audio/speech", TTS_AUTO="1")

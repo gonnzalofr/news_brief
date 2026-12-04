@@ -65,7 +65,8 @@ volumes:
   news-brief-data:
     name: news-brief-data
 
-networks:
-  default:
-    name: homelab
-    external: true
+# Optional: attach to an existing shared reverse-proxy network on your host.
+# networks:
+#   default:
+#     name: homelab
+#     external: true

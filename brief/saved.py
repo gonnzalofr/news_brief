@@ -146,12 +146,15 @@ def canonical_id(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
 
-def _normalise_id(raw: object, canon_url: str) -> str:
+def normalise_id(raw: object, canon_url: str) -> str:
     if isinstance(raw, str):
         candidate = raw.strip()
         if candidate and _SAFE_ID_RE.match(candidate) and ".." not in candidate:
             return candidate
     return canonical_id(canon_url)
+
+
+_normalise_id = normalise_id
 
 
 def _normalise_topics(raw: object) -> list[str]:

@@ -73,7 +73,7 @@ jobs:
             --env BRIEF_MODE=external \
             --publish 127.0.0.1:4960:4960 \
             news-brief:ci
-          trap 'docker rm -f brief >/dev/null 2>&1 || true' EXIT
+          trap 'docker rm -f -v brief >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 30); do
             if curl --silent --fail http://127.0.0.1:4960/healthz >/dev/null; then ready=1; break; fi

@@ -464,7 +464,7 @@ def _save_btn(
         canon_url = saved.canonical_url(href)
     except saved.ValidationError:
         canon_url = href
-    canon_id = saved._normalise_id(item_id, canon_url)
+    canon_id = saved.normalise_id(item_id, canon_url)
     topics_json = json.dumps(list(topics), ensure_ascii=False)
     return (
         '<button type="button" class="save-btn" hidden data-save-btn'

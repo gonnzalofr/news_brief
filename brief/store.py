@@ -15,15 +15,15 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
-try:
-    import fcntl
-except ImportError:  # Windows: fall back to in-process threading locks
-    fcntl = None  # type: ignore[assignment]
-
 from .model import Brief
 
 if TYPE_CHECKING:
     from .index import BriefIndex
+
+try:
+    import fcntl
+except ImportError:  # Windows: fall back to in-process threading locks
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
