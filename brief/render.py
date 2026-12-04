@@ -33,7 +33,7 @@ CSS = f"""
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   --scale: 1; --density: 1; --motion: 1; --weight-head: 500; --accent-h: 183;
   --bg: {THEME_LIGHT}; --surface: #f2ede4; --ink: #1c1a17; --ink-2: #413c35; --muted: #6a6258;
-  --visited: #524c44; --line: #ddd5c9; --empty: #cfc6b8;
+  --visited: #524c44; --line: #ddd5c9; --empty: #bfb5a5;
   --accent: hsl(var(--accent-h) 42% 32%); --flash: hsl(var(--accent-h) 34% 88%);
   --s-lead: calc(clamp(34px, 7.5vw, 54px) * var(--scale));
   --s-head: calc(clamp(21px, 4.2vw, 25px) * var(--scale));
@@ -51,13 +51,13 @@ CSS = f"""
 @media (prefers-color-scheme: dark) {{
   :root:not([data-theme="light"]) {{
     --bg: {THEME_DARK}; --surface: #211f1c; --ink: #ebe6dc; --ink-2: #c8c1b5; --muted: #989083;
-    --visited: #b5aea2; --line: #302c26; --empty: #433e36;
+    --visited: #b5aea2; --line: #302c26; --empty: #554f45;
     --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 24% 21%); color-scheme: dark;
   }}
 }}
 :root[data-theme="dark"] {{
   --bg: {THEME_DARK}; --surface: #211f1c; --ink: #ebe6dc; --ink-2: #c8c1b5; --muted: #989083;
-  --visited: #b5aea2; --line: #302c26; --empty: #433e36;
+  --visited: #b5aea2; --line: #302c26; --empty: #554f45;
   --accent: hsl(var(--accent-h) 35% 62%); --flash: hsl(var(--accent-h) 24% 21%); color-scheme: dark;
 }}
 @media (max-width: 560px) {{
@@ -69,7 +69,7 @@ body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: var(--
   font-feature-settings: "kern" 1, "liga" 1; font-kerning: normal;
   padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }}
 a {{ color: inherit; }}
-a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 .skip {{ position: absolute; left: -9999px; top: max(12px, env(safe-area-inset-top, 0px)); z-index: 20;
   padding: 8px 14px; background: var(--bg); color: var(--ink); border: 1px solid var(--accent); border-radius: 2px;
   font: 500 13px/1.2 var(--font-ui); text-decoration: none; }}
@@ -118,15 +118,19 @@ a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outli
 .copy-md-btn[hidden] {{ display: none; }}
 .copy-md-btn:hover {{ color: var(--ink); border-color: var(--ink); }}
 .copy-md-btn[data-copied="true"] {{ color: var(--accent); border-color: var(--accent); background: var(--surface); }}
-.save-btn {{ display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0;
+.save-btn, .read-btn {{ display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0;
   font: 500 calc(var(--s-meta) - 2px)/1.2 var(--font-body); letter-spacing: 0.08em; font-variant-caps: all-small-caps;
   color: var(--muted); cursor: pointer; vertical-align: baseline; }}
-.save-btn[hidden] {{ display: none; }}
+.save-btn[hidden], .read-btn[hidden] {{ display: none; }}
 .save-btn svg {{ width: 11px; height: 13px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.5; }}
-.save-btn:hover {{ color: var(--accent); }}
-.save-btn[aria-pressed="true"] {{ color: var(--accent); }}
+.read-btn svg {{ width: 12px; height: 12px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }}
+.save-btn:hover, .read-btn:hover {{ color: var(--accent); }}
+.save-btn[aria-pressed="true"], .read-btn[aria-pressed="true"] {{ color: var(--accent); }}
 .save-btn[aria-pressed="true"] svg {{ fill: currentColor; }}
 .sub .save-btn {{ margin-left: 8px; }}
+.save-status {{ font-style: italic; font-size: var(--s-meta); color: var(--muted); margin: 0 0 16px; }}
+.save-status[hidden] {{ display: none; }}
+.save-status[data-error="true"] {{ color: var(--accent); }}
 
 .filter-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
   margin-bottom: calc(var(--section) * 0.48); font-size: var(--s-meta); color: var(--muted); }}
@@ -157,7 +161,6 @@ a:focus-visible, button:focus-visible {{ outline: 2px solid var(--accent); outli
 .lead[hidden] {{ display: none; }}
 .lead .top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 12px; }}
 .lead .top .src {{ margin-left: 0; vertical-align: 0; }}
-.lead .top .mark {{ margin-left: auto; }}
 .lead .meta {{ font-style: italic; color: var(--accent); font-size: 16px; }}
 .lead h2 {{ font-family: var(--font-display); font-weight: 400; font-size: var(--s-lead); line-height: 1.08; letter-spacing: -0.01em; margin: 0 0 18px; text-wrap: balance; }}
 .lead p {{ font-size: calc(var(--s-body) + 2px); line-height: 1.55; margin: 0; max-width: 60ch; }}
@@ -184,18 +187,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
 .see a {{ color: var(--accent); text-decoration: none; }}
 .see a:hover {{ text-decoration: underline; }}
 
-.mark {{ display: inline-flex; align-items: center; justify-content: center; cursor: pointer; position: relative; color: var(--muted); }}
-.mark[hidden] {{ display: none; }}
-.mark input {{ position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }}
-.mark span {{ width: 15px; height: 15px; border: 1px solid var(--line); border-radius: 2px; display: inline-flex; align-items: center; justify-content: center;
-  background: transparent; transition: border-color calc(200ms * var(--motion)), background-color calc(200ms * var(--motion)); }}
-.mark span::after {{ content: ""; width: 8px; height: 4px; border-left: 1.5px solid var(--bg); border-bottom: 1.5px solid var(--bg);
-  transform: rotate(-45deg) translate(1px, -1px); opacity: 0; }}
-.mark:hover span {{ border-color: var(--accent); }}
-.mark input:focus-visible + span {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-.mark input:checked + span {{ background: var(--accent); border-color: var(--accent); }}
-.mark input:checked + span::after {{ opacity: 1; }}
-.lead.is-read h2, .lead.is-read p, .item.is-read h3, .item.is-read p {{ opacity: 0.56; transition: opacity calc(240ms * var(--motion)); }}
+.lead.is-read h2, .lead.is-read p, .item.is-read h3, .item.is-read p {{ opacity: 0.72; transition: opacity calc(240ms * var(--motion)); }}
 
 @keyframes target-flash {{
   0% {{ background-color: var(--flash); }}
@@ -252,9 +244,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   .rel {{ align-items: center; row-gap: 0; }}
   .see a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 2px; }}
   .foot nav a {{ display: inline-flex; align-items: center; min-height: 40px; padding-inline: 6px; }}
-  .jump a, .impact button, .pill, .topic, .copy-md-btn, .save-btn, .audio-bar .rss-link {{ display: inline-flex; align-items: center; min-height: 40px; }}
-  .mark {{ min-width: 40px; min-height: 40px; margin-left: -12px; }}
-  .lead .top .mark {{ margin-left: auto; margin-right: -12px; }}
+  .jump a, .impact button, .pill, .topic, .copy-md-btn, .save-btn, .read-btn, .audio-bar .rss-link {{ display: inline-flex; align-items: center; min-height: 40px; }}
 }}
 
 @media (prefers-reduced-motion: reduce) {{
@@ -269,7 +259,7 @@ time, .when, .sub .t, .archive .d, .foot {{ font-variant-numeric: tabular-nums; 
   }}
   body {{ background: #ffffff !important; color: #111111 !important; padding: 0; font-size: 11pt; line-height: 1.45; }}
   .sheet {{ max-width: none; padding-block: 0; }}
-  .theme, .skip, .bar, .audio-bar, .filter-bar, .filter-empty, .mark, .save-btn, .copy-md-btn, .tw, .foot nav, .notice details {{ display: none !important; }}
+  .theme, .skip, .bar, .audio-bar, .filter-bar, .filter-empty, .read-btn, .save-btn, .save-status, .copy-md-btn, .tw, .foot nav, .notice details {{ display: none !important; }}
   .plate {{ margin-bottom: 24pt; }}
   .lead, .item, .sub li, .plate {{ break-inside: avoid; page-break-inside: avoid; }}
   .sub h2 {{ break-after: avoid; page-break-after: avoid; }}
@@ -363,8 +353,12 @@ def safe_url(url: object) -> str:
     cleaned = url.strip()
     if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return ""
-    parts = urlsplit(cleaned)
-    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or not parts.hostname:
         return ""
     return cleaned
 
@@ -388,6 +382,11 @@ def _time(iso: str, tz: ZoneInfo, cls: str = "") -> str:
     dt = _local(iso, tz)
     c = f' class="{cls}"' if cls else ""
     return f'<time{c} datetime="{e(dt.isoformat(timespec="seconds"))}">{e(dt.strftime("%a %H:%M"))}</time>'
+
+
+def short_date(d: date, with_year: bool = False) -> str:
+    """British unpadded short date: '22 Nov' (or '22 Nov 2026' with_year=True)."""
+    return f"{d.day} {d.strftime('%b %Y')}" if with_year else f"{d.day} {d.strftime('%b')}"
 
 
 def _long_date(d: date) -> str:
@@ -417,11 +416,14 @@ def src(label: str, access: str) -> str:
     return f'<span class="src{kind}"{title}>{e(label)}</span>'
 
 
-def _read_box(s: Story) -> str:
+_CHECK_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5L4.8 9.2L10 3"/></svg>'
+
+
+def _read_btn(s: Story) -> str:
     return (
-        f'<label class="mark" title="Mark as read" hidden>'
-        f'<input type="checkbox" data-read="{e(s.id)}" aria-label="Mark as read: {e(s.headline)}">'
-        '<span aria-hidden="true"></span></label>'
+        f'<button type="button" class="read-btn" hidden data-read="{e(s.id)}"'
+        f' aria-pressed="false" aria-label="Mark as read: {e(s.headline)}">'
+        f"{_CHECK_SVG}<span>Mark read</span></button>"
     )
 
 
@@ -548,16 +550,24 @@ READER_JS = """
     const raw = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
     if (Array.isArray(raw)) read = new Set(raw.filter(x => typeof x === "string"));
   } catch (e) {}
-  for (const label of main.querySelectorAll(".mark")) {
-    const cb = label.querySelector("input[data-read]");
-    const art = label.closest("[data-story]");
-    if (!cb || !art) continue;
-    cb.checked = read.has(cb.dataset.read);
-    art.classList.toggle("is-read", cb.checked);
-    label.hidden = false;
-    cb.addEventListener("change", () => {
-      if (cb.checked) read.add(cb.dataset.read); else read.delete(cb.dataset.read);
-      art.classList.toggle("is-read", cb.checked);
+  const syncRead = (btn, art, headline, on) => {
+    btn.setAttribute("aria-pressed", String(on));
+    const span = btn.querySelector("span");
+    if (span) span.textContent = on ? "Read" : "Mark read";
+    btn.setAttribute("aria-label", (on ? "Mark as unread: " : "Mark as read: ") + headline);
+    art.classList.toggle("is-read", on);
+  };
+  for (const btn of main.querySelectorAll("button.read-btn[data-read]")) {
+    const art = btn.closest("[data-story]");
+    if (!art) continue;
+    const id = btn.dataset.read || "";
+    const headline = (btn.getAttribute("aria-label") || "").replace(/^Mark as (?:un)?read:\\s*/, "");
+    syncRead(btn, art, headline, read.has(id));
+    btn.hidden = false;
+    btn.addEventListener("click", () => {
+      const next = !read.has(id);
+      if (next) read.add(id); else read.delete(id);
+      syncRead(btn, art, headline, next);
       try { read.size ? localStorage.setItem(READ_KEY, JSON.stringify([...read])) : localStorage.removeItem(READ_KEY); } catch (e) {}
     });
   }
@@ -635,6 +645,14 @@ SAVE_JS = """
   const bar = main.querySelector(".bar");
   const copyBtn = main.querySelector("[data-copy-brief-md]");
   const saveBtns = [...main.querySelectorAll("[data-save-btn]")];
+  const statusEl = main.querySelector("[data-save-status]");
+  const isHttp = location.protocol === "http:" || location.protocol === "https:";
+  const say = (msg, isError) => {
+    if (!statusEl) return;
+    statusEl.textContent = msg || "";
+    statusEl.hidden = !msg;
+    if (isError) statusEl.dataset.error = "true"; else delete statusEl.dataset.error;
+  };
 
   const copyText = async text => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -655,57 +673,75 @@ SAVE_JS = """
   const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   const escMd = s => String(s || "").replace(/[\\r\\n]+/g, " ").replace(/\\[/g, "\\\\[").replace(/\\]/g, "\\\\]");
 
+  const buildFallbackMd = day => {
+    const topicSet = [];
+    const storyLines = [];
+    const readLines = [];
+    let n = 0;
+    for (const b of saveBtns) {
+      const kind = b.dataset.kind || "story";
+      const headline = b.dataset.headline || "";
+      const url = b.dataset.url || "";
+      const summary = b.dataset.summary || "";
+      const label = b.dataset.via || b.dataset.source || "";
+      let topics = [];
+      try { topics = JSON.parse(b.dataset.topics || "[]"); } catch (e) {}
+      for (const t of topics) {
+        const sl = slug(t);
+        if (sl && !topicSet.includes(sl)) topicSet.push(sl);
+      }
+      if (kind === "story") {
+        n++;
+        let block = "### " + n + ". [" + escMd(headline) + "](" + url + ")" + (label ? " — " + label : "");
+        if (summary) block += "\\n\\n" + summary;
+        storyLines.push(block);
+      } else if (kind === "read") {
+        readLines.push("- **[" + escMd(headline) + "](" + url + ")**" + (label ? " (" + label + ")" : "") + (summary ? " — " + summary : ""));
+      }
+    }
+    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const dp = day.split("-");
+    const niceDate = dp.length === 3 && MONTHS[Number(dp[1]) - 1] ? (Number(dp[2]) + " " + MONTHS[Number(dp[1]) - 1] + " " + dp[0]) : day;
+    const parts = [
+      "---\\ntitle: " + JSON.stringify("Morning Brief — " + niceDate) + "\\ntype: reference\\nstatus: active\\ntopic: [" + topicSet.join(", ") + "]\\ndate: " + day + "\\nsource: news-brief\\n---",
+      "# Morning Brief — " + niceDate,
+    ];
+    if (storyLines.length) parts.push("## Stories\\n\\n" + storyLines.join("\\n\\n"));
+    if (readLines.length) parts.push("## For later\\n\\n" + readLines.join("\\n"));
+    return parts.join("\\n\\n") + "\\n";
+  };
+
   if (copyBtn) {
     if (bar) bar.hidden = false;
     copyBtn.hidden = false;
     copyBtn.addEventListener("click", async () => {
       const day = main.dataset.briefDate || "";
-      const topicSet = [];
-      const storyLines = [];
-      const readLines = [];
-      let n = 0;
-      for (const b of saveBtns) {
-        const kind = b.dataset.kind || "story";
-        const headline = b.dataset.headline || "";
-        const url = b.dataset.url || "";
-        const summary = b.dataset.summary || "";
-        const label = b.dataset.via || b.dataset.source || "";
-        let topics = [];
-        try { topics = JSON.parse(b.dataset.topics || "[]"); } catch (e) {}
-        for (const t of topics) {
-          const sl = slug(t);
-          if (sl && !topicSet.includes(sl)) topicSet.push(sl);
-        }
-        if (kind === "story") {
-          n++;
-          let block = "### " + n + ". [" + escMd(headline) + "](" + url + ")" + (label ? " — " + label : "");
-          if (summary) block += "\\n\\n" + summary;
-          storyLines.push(block);
-        } else if (kind === "read") {
-          readLines.push("- **[" + escMd(headline) + "](" + url + ")**" + (label ? " (" + label + ")" : "") + (summary ? " — " + summary : ""));
-        }
+      let md = "";
+      if (isHttp && day) {
+        try {
+          const res = await fetch("/api/brief/" + encodeURIComponent(day) + ".md", {
+            credentials: "same-origin",
+            headers: {Accept: "text/markdown, text/plain"},
+          });
+          if (res.ok) md = await res.text();
+        } catch (e) {}
       }
-      const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-      const dp = day.split("-");
-      const niceDate = dp.length === 3 && MONTHS[Number(dp[1]) - 1] ? (Number(dp[2]) + " " + MONTHS[Number(dp[1]) - 1] + " " + dp[0]) : day;
-      const parts = [
-        "---\\ntitle: " + JSON.stringify("Morning Brief — " + niceDate) + "\\ntype: reference\\nstatus: active\\ntopic: [" + topicSet.join(", ") + "]\\ndate: " + day + "\\nsource: news-brief\\n---",
-        "# Morning Brief — " + niceDate,
-      ];
-      if (storyLines.length) parts.push("## Stories\\n\\n" + storyLines.join("\\n\\n"));
-      if (readLines.length) parts.push("## For later\\n\\n" + readLines.join("\\n"));
+      if (!md) md = buildFallbackMd(day);
       try {
-        await copyText(parts.join("\\n\\n") + "\\n");
+        await copyText(md);
+        say("");
         const prev = copyBtn.dataset.origLabel || copyBtn.textContent;
         copyBtn.dataset.origLabel = prev;
         copyBtn.textContent = "Copied";
         copyBtn.dataset.copied = "true";
         window.setTimeout(() => { copyBtn.textContent = prev; delete copyBtn.dataset.copied; }, 1800);
-      } catch (e) {}
+      } catch (e) {
+        say("Could not copy Markdown to clipboard.", true);
+      }
     });
   }
 
-  if (!saveBtns.length || !(location.protocol === "http:" || location.protocol === "https:")) return;
+  if (!saveBtns.length || !isHttp) return;
   const setState = (btn, savedId) => {
     const on = Boolean(savedId);
     btn.setAttribute("aria-pressed", String(on));
@@ -719,11 +755,12 @@ SAVE_JS = """
   fetch("/api/saved?status=active", {credentials: "same-origin", headers: {Accept: "application/json"}})
     .then(r => r.ok ? r.json() : null)
     .then(data => {
-      if (!data || !Array.isArray(data.items)) return;
       const byUrl = new Map(), byId = new Map();
-      for (const it of data.items) {
-        if (it && it.url) byUrl.set(it.url, it.id);
-        if (it && it.id) byId.set(it.id, it.id);
+      if (data && Array.isArray(data.items)) {
+        for (const it of data.items) {
+          if (it && it.url) byUrl.set(it.url, it.id);
+          if (it && it.id) byId.set(it.id, it.id);
+        }
       }
       for (const btn of saveBtns) {
         const match = byUrl.get(btn.dataset.url || "") || byId.get(btn.dataset.id || "") || "";
@@ -731,7 +768,9 @@ SAVE_JS = """
         btn.hidden = false;
       }
     })
-    .catch(() => {});
+    .catch(() => {
+      for (const btn of saveBtns) btn.hidden = false;
+    });
 
   main.addEventListener("click", async ev => {
     const btn = ev.target.closest("[data-save-btn]");
@@ -744,7 +783,12 @@ SAVE_JS = """
           credentials: "same-origin",
           headers: {Accept: "application/json"},
         });
-        if (res.ok || res.status === 404) setState(btn, "");
+        if (res.ok || res.status === 404) {
+          setState(btn, "");
+          say("");
+        } else {
+          say("Could not remove this item from Saved just now.", true);
+        }
       } else {
         let topics = [];
         try { topics = JSON.parse(btn.dataset.topics || "[]"); } catch (e) {}
@@ -766,10 +810,19 @@ SAVE_JS = """
         });
         if (res.ok) {
           const data = await res.json();
-          if (data && data.item && data.item.id) setState(btn, data.item.id);
+          if (data && data.item && data.item.id) {
+            setState(btn, data.item.id);
+            say("");
+          } else {
+            say("Could not save this item just now.", true);
+          }
+        } else {
+          say("Could not save this item just now.", true);
         }
       }
     } catch (e) {
+      const removing = btn.getAttribute("aria-pressed") === "true";
+      say(removing ? "Could not remove this item from Saved just now." : "Could not save this item just now.", true);
     } finally {
       btn.disabled = false;
     }
@@ -779,20 +832,54 @@ SAVE_JS = """
 """
 
 
-def _page(title: str, body: str, tweaks: bool) -> str:
+_NAV_ITEMS: tuple[tuple[str, str], ...] = (
+    ("/", "Latest brief"),
+    ("/archive", "All briefs"),
+    ("/weekly", "Weekly"),
+    ("/topics", "Topics"),
+    ("/search", "Search"),
+    ("/saved", "Saved"),
+    ("/feed.xml", "Atom"),
+    ("/podcast.xml", "Podcast"),
+)
+
+
+def footer_nav(
+    current: str = "",
+    prev_link: tuple[str, str] | None = None,
+    next_link: tuple[str, str] | None = None,
+) -> str:
+    """Unified broadsheet footer navigation across every page."""
+    links: list[str] = []
+    if prev_link:
+        links.append(f'<a href="{e(prev_link[0])}">{e(prev_link[1])}</a>')
+    for href, label_text in _NAV_ITEMS:
+        if href == current:
+            continue
+        links.append(f'<a href="{href}">{label_text}</a>')
+    if next_link:
+        links.append(f'<a href="{e(next_link[0])}">{e(next_link[1])}</a>')
+    return f'<nav aria-label="Brief navigation">{"".join(links)}</nav>'
+
+
+def _page(title: str, body: str, tweaks: bool, extra_css: str = "") -> str:
     fonts = f'<link rel="stylesheet" href="{FONTS_URL}">' + (f'<link rel="stylesheet" href="{TWEAK_FONTS_URL}">' if tweaks else "")
+    extra_style = f"\n<style>{extra_css}</style>" if extra_css else ""
     return (
         '<!doctype html>\n<html lang="en-GB">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
         f"<title>{e(title)}</title>\n"
         '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">\n'
         '<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">\n<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n'
+        '<link rel="alternate" type="application/atom+xml" title="Morning Brief (Atom)" href="/feed.xml">\n'
+        '<link rel="alternate" type="application/feed+json" title="Morning Brief (JSON Feed)" href="/feed.json">\n'
+        '<link rel="alternate" type="application/rss+xml" title="Morning Brief Podcast" href="/podcast.xml">\n'
         f'<meta name="theme-color" content="{THEME_LIGHT}" media="(prefers-color-scheme: light)">\n'
         f'<meta name="theme-color" content="{THEME_DARK}" media="(prefers-color-scheme: dark)">\n'
         f"{THEME_EARLY}\n"
         '<meta name="apple-mobile-web-app-title" content="Brief">\n'
         '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n'
-        f"{fonts}\n<style>{CSS}</style>\n</head>\n<body>\n"
+        f"{fonts}\n<style>{CSS}</style>{extra_style}\n</head>\n<body>\n"
         '<a class="skip" href="#content">Skip to content</a>\n'
         f"{THEME_SWITCH}{body}\n{TWEAKS if tweaks else ''}\n</body>\n</html>\n"
     )
@@ -888,6 +975,8 @@ def brief_page(
             '<span class="filter-count" aria-live="polite"></span>'
             "</div>"
         )
+    if stories or b.reads:
+        controls += '<p class="save-status" data-save-status role="status" aria-live="polite" hidden></p>'
 
     body = ""
     if stories:
@@ -895,25 +984,27 @@ def brief_page(
         meta = ", ".join(x for x in (lead.topics[0] if lead.topics else "", lead.place) if x)
         meta = f"{e(meta)} · " if meta else ""
         lead_save = _save_btn(lead.id, lead.url, lead.headline, lead.summary, lead.source, lead.via, b.date, "story", lead.topics)
+        lead_actions = f"{lead_save}{_read_btn(lead)}"
         body += (
             f'<article class="lead" id="s1" data-story data-weight="{lead.weight}">'
             f'<div class="top">{meter(lead.weight, True)}'
             f'<span class="meta">{meta}{_time(lead.published, tz, "when")}</span>'
-            f'{src(lead.label, lead.access)}{_read_box(lead)}</div>'
+            f"{src(lead.label, lead.access)}</div>"
             f'<h2>{_ext_link(lead.url, lead.headline)}</h2>'
-            f"<p>{e(lead.summary)}</p>{_rel(0, stories, links, suffix=lead_save)}</article>"
+            f"<p>{e(lead.summary)}</p>{_rel(0, stories, links, suffix=lead_actions)}</article>"
         )
         rows = []
         for i, s in enumerate(stories[1:], 1):
             when_html = _time(s.published, tz)
             where = f"{e(s.place)} · {when_html}" if s.place else when_html
             story_save = _save_btn(s.id, s.url, s.headline, s.summary, s.source, s.via, b.date, "story", s.topics)
+            story_actions = f"{story_save}{_read_btn(s)}"
             rows.append(
                 f'<article class="item" id="s{i + 1}" data-story data-weight="{s.weight}">'
-                f'<div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}{_read_box(s)}</div>'
+                f'<div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}</div>'
                 f'<div><h3>{_ext_link(s.url, s.headline)}{src(s.label, s.access)}</h3>'
                 + (f"<p>{e(s.summary)}</p>" if s.summary else "")
-                + f'{_rel(i, stories, links, prefix=f"<span class=\"when\">{where}</span>", suffix=story_save)}</div></article>'
+                + f'{_rel(i, stories, links, prefix=f"<span class=\"when\">{where}</span>", suffix=story_actions)}</div></article>'
             )
         if rows:
             body += f'<div class="idx" id="stories">{"".join(rows)}</div>'
@@ -940,35 +1031,41 @@ def brief_page(
 
     count = f"{len(stories)} {'story' if len(stories) == 1 else 'stories'}"
     by = f"Written by {e(b.writer)}." if b.writer else "Not written by a model."
-    nav = []
+    prev_link = None
     if prev_date:
-        nav.append(f'<a href="/{e(prev_date)}">‹ {e(date.fromisoformat(prev_date).strftime("%A %d %b"))}</a>')
-    nav.append('<a href="/archive">All briefs</a>')
-    nav.append('<a href="/saved">Saved</a>')
+        pd = date.fromisoformat(prev_date)
+        prev_link = (f"/{prev_date}", f"‹ {pd.strftime('%A')} {short_date(pd)}")
+    next_link = None
     if next_date:
-        nav.append(f'<a href="/{e(next_date)}">{e(date.fromisoformat(next_date).strftime("%A %d %b"))} ›</a>')
+        nd = date.fromisoformat(next_date)
+        next_link = (f"/{next_date}", f"{nd.strftime('%A')} {short_date(nd)} ›")
+    current_route = "" if next_date else "/"
     foot = (
         f'<footer class="foot"><p>About {_minutes(b)} minute{"s" if _minutes(b) != 1 else ""}. {count} from {b.candidates} items, '
         f'{_time(b.window_start, tz)} to {_time(b.window_end, tz)} ({e(tz.key)}). {by}</p>'
-        f'<nav aria-label="Brief navigation">{"".join(nav)}</nav></footer>'
+        f"{footer_nav(current=current_route, prev_link=prev_link, next_link=next_link)}</footer>"
     )
     page_body = (
         f'<main class="sheet" id="content" data-brief-date="{e(b.date)}">'
         f"{plate}{audio_bar}{notice}{controls}{body}{foot}</main>{READER_JS if stories else ''}{SAVE_JS if (stories or b.reads) else ''}"
     )
-    return _page(f"Morning Brief, {day.strftime('%a %d %b')}", page_body, tweaks)
+    return _page(f"Morning Brief, {day.strftime('%a')} {short_date(day)}", page_body, tweaks)
 
 
 def archive_page(entries: list[tuple[str, str, int]], tweaks: bool = False) -> str:
     """entries: (date, lead headline, story count), newest first."""
-    lis = "".join(
-        f'<li><a href="/{e(d)}"><time class="d" datetime="{e(d)}">{e(date.fromisoformat(d).strftime("%a %d %b %Y"))}</time>'
-        f'<span><span class="h">{e(h)}</span> <span class="d">· {n} {"story" if n == 1 else "stories"}</span></span></a></li>'
-        for d, h, n in entries
-    )
+    items: list[str] = []
+    for d, h, n in entries:
+        dt = date.fromisoformat(d)
+        label_date = f"{dt.strftime('%a')} {short_date(dt, with_year=True)}"
+        items.append(
+            f'<li><a href="/{e(d)}"><time class="d" datetime="{e(d)}">{e(label_date)}</time>'
+            f'<span><span class="h">{e(h)}</span> <span class="d">· {n} {"story" if n == 1 else "stories"}</span></span></a></li>'
+        )
+    lis = "".join(items)
     body = (
         '<main class="sheet archive" id="content"><header class="plate"><div class="k">All</div><h1 class="n">Briefs</h1></header>'
         + (f"<ol>{lis}</ol>" if lis else '<p class="empty">No briefs yet. The first one arrives at the next run.</p>')
-        + '<footer class="foot"><nav aria-label="Brief navigation"><a href="/">Latest brief</a><a href="/saved">Saved</a></nav></footer></main>'
+        + f'<footer class="foot">{footer_nav(current="/archive")}</footer></main>'
     )
     return _page("Morning Brief archive", body, tweaks)
