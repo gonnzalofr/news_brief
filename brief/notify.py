@@ -1,4 +1,4 @@
-"""The push to the phone, through ntfy, like the homelab's other services."""
+"""The push to the phone, through ntfy."""
 
 from __future__ import annotations
 
