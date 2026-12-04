@@ -663,7 +663,7 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
         item, _ = saved_store.add({"url": "https://example.com/keepalive", "headline": "Keepalive item"})
         empty_rfile = io.BytesIO(b"")
 
-        # Transfer-Encoding rejected with 400 + close_conn=True for POST, PATCH, DELETE
+        # Transfer-Encoding rejected with 501 + close_conn=True for POST, PATCH, DELETE
         for method, path in (
             ("POST", "/api/saved"),
             ("PATCH", f"/api/saved/{item.id}"),
@@ -678,7 +678,7 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
                 saved_store,
             )
             self.assertIsNotNone(resp)
-            self.assertEqual((resp[0], resp[4]), (400, True), f"{method} {path}")
+            self.assertEqual((resp[0], resp[4]), (501, True), f"{method} {path}")
 
         # Missing or malformed Content-Length -> 400 + close_conn=True
         for hdrs in (
@@ -735,7 +735,7 @@ class SavedHttpApiAndPageTest(_SavedServerBase):
             headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
             body=b"0\r\n\r\n",
         )
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 501)
         self.assertEqual(headers.get("Connection", "").lower(), "close")
 
     def test_markdown_endpoints_and_pagination_and_a11y(self):

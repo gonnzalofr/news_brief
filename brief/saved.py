@@ -1144,7 +1144,7 @@ def dispatch_mutation(
         return _json_response(HTTPStatus.FORBIDDEN, {"error": csrf_err}, close_conn=True)
 
     if (headers.get("Transfer-Encoding") or "").strip():
-        return _json_response(HTTPStatus.BAD_REQUEST, {"error": "Transfer-Encoding is not supported"}, close_conn=True)
+        return _json_response(HTTPStatus.NOT_IMPLEMENTED, {"error": "Transfer-Encoding is not supported"}, close_conn=True)
 
     body_drained = False
     try:
