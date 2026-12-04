@@ -197,6 +197,9 @@ class StubTtsAndCliTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.requests: list[dict] = []
         self.response_status = 200
+        self.response_content_type = "audio/mpeg"
+        self.response_headers: dict[str, str] = {}
+        self.response_delay = 0.0
         self.response_body = b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"FAKE-MP3-AUDIO-DATA-" * 8)
 
         outer = self
@@ -208,13 +211,19 @@ class StubTtsAndCliTest(unittest.TestCase):
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)
+                if outer.response_delay:
+                    import time
+                    time.sleep(outer.response_delay)
                 outer.requests.append({
                     "path": self.path,
                     "content_type": self.headers.get("Content-Type"),
+                    "authorization": self.headers.get("Authorization"),
                     "body": json.loads(raw.decode("utf-8")),
                 })
                 self.send_response(outer.response_status)
-                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Type", outer.response_content_type)
+                for k, v in outer.response_headers.items():
+                    self.send_header(k, v)
                 self.send_header("Content-Length", str(len(outer.response_body)))
                 self.end_headers()
                 self.wfile.write(outer.response_body)
@@ -320,10 +329,309 @@ class StubTtsAndCliTest(unittest.TestCase):
     def test_tts_http_error_leaves_no_partial_file(self):
         self.response_status = 502
         self.response_body = b"bad gateway"
-        code, _, err = self.run_cli({"TTS_URL": self.tts_url}, "audio", "2026-11-21")
+        with self.assertLogs("brief.audio", level="WARNING"):
+            code, _, err = self.run_cli({"TTS_URL": self.tts_url}, "audio", "2026-11-21")
         self.assertEqual(code, 1)
         self.assertIn("HTTP 502", err)
         self.assertFalse((Path(self.tmp.name) / "audio" / "2026-11-21.mp3").exists())
+
+    def test_generate_audio_wires_api_key_model_and_keeps_5_arg_custom_synth_compat(self):
+        base_cfg = cfg(self.tmp.name, TTS_URL=self.tts_url, TTS_VOICE="nova", TTS_FORMAT="mp3")
+
+        class ExtendedCfg:
+            def __getattr__(self, name: str):
+                if name == "tts_api_key":
+                    return "sk-test-secret-999"
+                if name == "tts_model":
+                    return "gpt-4o-mini-tts"
+                return getattr(base_cfg, name)
+
+        res = audio.generate_audio(_mini_brief("2026-11-21"), ExtendedCfg())  # type: ignore[arg-type]
+        self.assertFalse(res.skipped)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0]["authorization"], "Bearer sk-test-secret-999")
+        self.assertEqual(self.requests[0]["body"]["model"], "gpt-4o-mini-tts")
+
+        # Custom 5-arg synthesize_fn fake must continue to work cleanly.
+        seen_args: list[tuple] = []
+
+        def fake_synth(script: str, url: str, voice: str, fmt: str, timeout: float) -> bytes:
+            seen_args.append((url, voice, fmt))
+            return b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"custom-synth-mp3"
+
+        res2 = audio.generate_audio(_mini_brief("2026-11-21"), ExtendedCfg(), force=True, synthesize_fn=fake_synth)  # type: ignore[arg-type]
+        self.assertFalse(res2.skipped)
+        self.assertEqual(seen_args, [(self.tts_url, "nova", "mp3")])
+
+    def test_streaming_max_bytes_etag_sidecar_fsync_and_stale_temp_pruning(self):
+        import hashlib
+        import time
+
+        adir = Path(self.tmp.name) / "audio"
+        adir.mkdir(parents=True, exist_ok=True)
+        stale_tmp = adir / ".2026-11-20.mp3.stale.tmp"
+        fresh_tmp = adir / ".2026-11-20.mp3.fresh.tmp"
+        stale_tmp.write_bytes(b"old")
+        fresh_tmp.write_bytes(b"new")
+        two_hours_ago = time.time() - 7200
+        os.utime(stale_tmp, (two_hours_ago, two_hours_ago))
+
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        c = cfg(self.tmp.name, TTS_URL=self.tts_url, TTS_FORMAT="mp3")
+        with mock.patch("os.fsync", side_effect=spy_fsync):
+            res = audio.generate_audio(_mini_brief("2026-11-21"), c)
+
+        self.assertGreaterEqual(len(fsync_calls), 2)
+        self.assertFalse(stale_tmp.exists())
+        self.assertTrue(fresh_tmp.exists())
+        assert res.audio_path is not None and res.meta is not None
+        expected_sha = hashlib.sha256(self.response_body).hexdigest()
+        expected_etag = f'"{expected_sha[:24]}"'
+        self.assertEqual(res.meta["sha256"], expected_sha)
+        self.assertEqual(res.meta["etag"], expected_etag)
+
+        # cached_etag and stream_etag must NOT re-hash from disk when sidecar matches.
+        with mock.patch("hashlib.file_digest", side_effect=AssertionError("must not rehash")):
+            self.assertEqual(audio.cached_etag(res.audio_path), expected_etag)
+            with open(res.audio_path, "rb") as fh:
+                self.assertEqual(audio.stream_etag(fh), expected_etag)
+
+        # If file changes on disk (size mismatch), fall back to rehashing.
+        res.audio_path.write_bytes(self.response_body + b"extra")
+        new_sha = hashlib.sha256(self.response_body + b"extra").hexdigest()
+        self.assertEqual(audio.cached_etag(res.audio_path), f'"{new_sha[:24]}"')
+
+        # Incremental MAX_AUDIO_BYTES enforcement leaves no partial files.
+        self.response_body = b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"X" * 200)
+        with mock.patch.object(audio, "MAX_AUDIO_BYTES", 64):
+            with self.assertRaises(audio.AudioError):
+                audio.generate_audio(_mini_brief("2026-11-22"), c)
+        self.assertFalse((adir / "2026-11-22.mp3").exists())
+        self.assertEqual([p.name for p in adir.iterdir() if p.name.startswith(".2026-11-22")], [])
+
+    def test_tts_security_blocks_redirects_invalid_ctype_bad_magic_and_scrubs_errors(self):
+        c = cfg(self.tmp.name, TTS_URL=self.tts_url, TTS_FORMAT="mp3")
+
+        # Redirects must be blocked to prevent Authorization header leak.
+        self.response_status = 302
+        self.response_headers = {"Location": "http://127.0.0.1:9/steal"}
+        self.response_body = b""
+        with self.assertRaises(audio.AudioError):
+            audio.generate_audio(_mini_brief("2026-11-21"), c)
+
+        # text/html and application/json responses must be rejected.
+        self.response_headers = {}
+        self.response_status = 200
+        self.response_content_type = "application/json"
+        self.response_body = b'{"error": "bad request"}'
+        with self.assertRaises(audio.AudioError):
+            audio.generate_audio(_mini_brief("2026-11-21"), c)
+
+        # Invalid magic bytes for mp3/wav/ogg must be rejected.
+        self.response_content_type = "audio/mpeg"
+        self.response_body = b"NOT-A-VALID-MP3-HEADER"
+        with self.assertRaises(audio.AudioError):
+            audio.generate_audio(_mini_brief("2026-11-21"), c)
+
+        # Valid raw MP3 frame sync (0xFF 0xFB) is accepted.
+        self.response_body = b"\xff\xfb\x90\x00" + (b"\x00" * 64)
+        res = audio.generate_audio(_mini_brief("2026-11-21"), c)
+        self.assertIsNotNone(res.audio_path)
+
+        # HTTPError logs truncated snippet with api_key scrubbed.
+        self.response_status = 401
+        self.response_content_type = "application/json"
+        self.response_body = b'{"error": "invalid key sk-top-secret-abc123 rejected"}'
+        with self.assertLogs("brief.audio", level="WARNING") as logs:
+            with self.assertRaises(audio.AudioError):
+                audio.synthesize("hello", self.tts_url, api_key="sk-top-secret-abc123")
+        joined = "\n".join(logs.output)
+        self.assertNotIn("sk-top-secret-abc123", joined)
+        self.assertIn("[REDACTED]", joined)
+
+    def test_concurrent_generate_audio_synthesizes_only_once(self):
+        self.response_delay = 0.15
+        c = cfg(self.tmp.name, TTS_URL=self.tts_url, TTS_FORMAT="mp3")
+        brief = _mini_brief("2026-11-21")
+        results: list[audio.AudioResult] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=5)
+                results.append(audio.generate_audio(brief, c))
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(sorted(r.skipped for r in results), [False, True])
+
+    def test_compile_script_enforces_4000_char_cap_and_audio_duration_parsers(self):
+        import struct
+
+        long_summary = " ".join(f"Sentence number {i} details major economic developments across markets." for i in range(40))
+        dense_stories = [
+            Story(
+                id=f"d{i}",
+                url=f"https://news.example/d{i}",
+                headline=f"Headline {i} covering extensive global policy negotiations and industrial output",
+                summary=long_summary,
+                weight=5,
+                topics=["Economy"],
+                place="London",
+                published="2026-11-22T05:00:00+00:00",
+                source="BBC",
+                access="free",
+            )
+            for i in range(8)
+        ]
+        script = audio.compile_script(_mini_brief("2026-11-22", stories=dense_stories))
+        self.assertLessEqual(len(script), 4000)
+        self.assertTrue(script.startswith("Good morning."))
+        self.assertIn("Have a good morning.", script)
+
+        # MP3 CBR duration: MPEG1 Layer III, 128 kbps (bitrate idx 9 -> 0x90), 44100 Hz -> 32000 bytes = 2s.
+        cbr_path = Path(self.tmp.name) / "cbr.mp3"
+        cbr_path.write_bytes(b"\xff\xfb\x90\x00" + (b"\x00" * (32000 - 4)))
+        self.assertEqual(audio._mp3_duration_seconds(cbr_path), 2)
+
+        # MP3 Xing VBR header: MPEG1 Layer III, stereo (Xing offset 36), 44100 Hz, 115 frames (~3s).
+        xing_frame = bytearray(417)
+        xing_frame[0:4] = b"\xff\xfb\x90\x00"
+        xing_frame[36:40] = b"Xing"
+        xing_frame[40:44] = struct.pack(">I", 1)  # frames flag
+        xing_frame[44:48] = struct.pack(">I", 115)  # 115 * 1152 / 44100 = 3.004s
+        xing_path = Path(self.tmp.name) / "xing.mp3"
+        xing_path.write_bytes(bytes(xing_frame))
+        self.assertEqual(audio._mp3_duration_seconds(xing_path), 3)
+
+        # Ogg Opus duration: granule at 48000 Hz -> 240000 = 5s.
+        opus_head = b"OggS\x00\x02" + struct.pack("<q", 0) + (b"\x00" * 13) + b"\x13" + b"OpusHead\x01\x02" + struct.pack("<HI", 0, 48000) + b"\x00\x00\x00"
+        opus_tail = b"OggS\x00\x04" + struct.pack("<q", 48000 * 5) + (b"\x00" * 13) + b"\x00"
+        opus_path = Path(self.tmp.name) / "test.ogg"
+        opus_path.write_bytes(opus_head + opus_tail)
+        self.assertEqual(audio._ogg_duration_seconds(opus_path), 5)
+
+        # Ogg Vorbis duration: sample_rate=44100 Hz, granule=44100*4 -> 4s.
+        vorbis_id = b"\x01vorbis" + struct.pack("<IBI", 0, 2, 44100) + (b"\x00" * 14)
+        vorbis_head = b"OggS\x00\x02" + struct.pack("<q", 0) + (b"\x00" * 13) + bytes([len(vorbis_id)]) + vorbis_id
+        vorbis_tail = b"OggS\x00\x04" + struct.pack("<q", 44100 * 4) + (b"\x00" * 13) + b"\x00"
+        vorbis_path = Path(self.tmp.name) / "vorbis.ogg"
+        vorbis_path.write_bytes(vorbis_head + vorbis_tail)
+        self.assertEqual(audio._ogg_duration_seconds(vorbis_path), 4)
+
+    def test_podcast_feed_base_url_and_cfg_brief_url_fallback(self):
+        c = cfg(self.tmp.name, BRIEF_URL="https://from-cfg.example")
+        adir = Path(self.tmp.name) / "audio"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "2026-11-22.mp3").write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"audio")
+
+        xml_override = audio.podcast_feed(Path(self.tmp.name), store=self.store, base_url="https://override.example/")
+        root1 = ET.fromstring(xml_override)
+        self.assertEqual(root1.find("channel/item/enclosure").attrib["url"], "https://override.example/audio/2026-11-22.mp3")
+        self.assertEqual(root1.find("channel/itunes:image", namespaces=ITUNES_NS).attrib["href"], "https://override.example/icon-192.png")
+
+        xml_cfg = audio.podcast_feed(Path(self.tmp.name), store=self.store, cfg=c)
+        root2 = ET.fromstring(xml_cfg)
+        self.assertEqual(root2.find("channel/item/enclosure").attrib["url"], "https://from-cfg.example/audio/2026-11-22.mp3")
+        self.assertEqual(root2.find("channel/itunes:image", namespaces=ITUNES_NS).attrib["href"], "https://from-cfg.example/icon-192.png")
+
+    def test_strict_sidecar_etag_validation_rejects_missing_mtime_wrong_format_and_malformed_etag(self):
+        import hashlib
+
+        adir = Path(self.tmp.name) / "audio"
+        adir.mkdir(parents=True, exist_ok=True)
+        mp3_path = adir / "2026-11-21.mp3"
+        payload = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"strict-etag-bytes"
+        mp3_path.write_bytes(payload)
+        st = mp3_path.stat()
+        real_etag = f'"{hashlib.sha256(payload).hexdigest()[:24]}"'
+        meta_path = adir / "2026-11-21.json"
+
+        # 1. Missing mtime_ns -> must NOT trust sidecar ETag (re-hash instead).
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 2. Bool mtime_ns -> must NOT trust sidecar ETag.
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "mtime_ns": True, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 3. Sidecar for another format (.wav) -> must NOT reuse for .mp3.
+        meta_path.write_text(
+            json.dumps({"filename": "2026-11-21.wav", "format": "wav", "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "etag": '"deadbeefcafebabe"'}),
+            encoding="utf-8",
+        )
+        self.assertEqual(audio.cached_etag(mp3_path), real_etag)
+
+        # 4. Malformed / CRLF-injecting ETag in sidecar -> must NOT trust.
+        for bad_etag in ('"abc\r\nX-Injected: 1"', '"not-hex-zzzzzzzz"', '"a"b"', '""', '"1234"'):
+            meta_path.write_text(
+                json.dumps({"filename": "2026-11-21.mp3", "format": "mp3", "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "etag": bad_etag}),
+                encoding="utf-8",
+            )
+            self.assertEqual(audio.cached_etag(mp3_path), real_etag, msg=f"accepted bad etag {bad_etag!r}")
+
+    def test_trim_script_drops_dangling_single_sentence_intro_and_hardens_parsers_and_base_url(self):
+        import struct
+
+        opener = "Good morning. This is your Morning Brief for Sunday, 22 November."
+        middle = "Turning to London, from the BBC. A very long headline sentence that intentionally exceeds the remaining character budget by a wide margin."
+        closer = "Have a good morning."
+        # Budget leaves enough room for opener + intro sentence + closer, but NOT intro + headline.
+        budget = len(opener) + 2 + len("Turning to London, from the BBC.") + 2 + len(closer) + 10
+        trimmed = audio._trim_script([opener, middle, closer], max_chars=budget)
+        self.assertLessEqual(len(trimmed), budget)
+        self.assertNotIn("Turning to London, from the BBC.", trimmed)
+        self.assertIn(opener, trimmed)
+        self.assertIn(closer, trimmed)
+
+        # MP3 Xing VBR header WITH 2-byte CRC protection (b1=0xFA, bit 0 == 0 -> Xing at offset 36 + 2 = 38).
+        crc_xing = bytearray(417)
+        crc_xing[0:4] = b"\xff\xfa\x90\x00"  # MPEG1 Layer III, CRC protected (bit 0 = 0), 128 kbps, 44100 Hz, stereo
+        crc_xing[38:42] = b"Xing"
+        crc_xing[42:46] = struct.pack(">I", 1)
+        crc_xing[46:50] = struct.pack(">I", 153)  # 153 * 1152 / 44100 = 4.00s
+        crc_path = Path(self.tmp.name) / "crc_xing.mp3"
+        crc_path.write_bytes(bytes(crc_xing))
+        self.assertEqual(audio._mp3_duration_seconds(crc_path), 4)
+
+        # Ogg serial matching: trailing page with a DIFFERENT serial (0x22222222) must be ignored in favour of serial 0x11111111.
+        serial_a = struct.pack("<I", 0x11111111)
+        serial_b = struct.pack("<I", 0x22222222)
+        opus_hdr = (
+            b"OggS\x00\x02" + struct.pack("<q", 0) + serial_a + struct.pack("<II", 0, 0) + b"\x01\x13"
+            + b"OpusHead\x01\x02" + struct.pack("<HI", 0, 48000) + b"\x00\x00\x00"
+        )
+        page_a = b"OggS\x00\x04" + struct.pack("<q", 48000 * 6) + serial_a + struct.pack("<II", 1, 0) + b"\x00"
+        page_b = b"OggS\x00\x04" + struct.pack("<q", 48000 * 99) + serial_b + struct.pack("<II", 1, 0) + b"\x00"
+        ogg_path = Path(self.tmp.name) / "serial.ogg"
+        ogg_path.write_bytes(opus_hdr + page_a + page_b)
+        self.assertEqual(audio._ogg_duration_seconds(ogg_path), 6)
+
+        # _safe_base_url rejects control characters (CR/LF/NUL/DEL).
+        self.assertEqual(audio._safe_base_url("https://brief.example\r\nX-Evil: 1"), "")
+        self.assertEqual(audio._safe_base_url("https://brief.example/\x00bad"), "")
 
 
 class AudioServerAndPodcastTest(unittest.TestCase):

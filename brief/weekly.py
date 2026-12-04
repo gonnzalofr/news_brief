@@ -12,7 +12,7 @@ import uuid
 from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote_plus, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -21,11 +21,11 @@ from . import external, feeds, render
 from .config import Config
 from .index import slugify
 from .model import Also, Brief, iso, label
-from .store import Store, _write, file_lock
+from .store import Store, atomic_write_text, file_lock
 
 log = logging.getLogger(__name__)
 
-WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})\Z")
+WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})\Z", re.ASCII)
 WEEKLY_PENDING_VERSION = 1
 WEEKLY_NARRATIVE_VERSION = 1
 DEFAULT_WRITER = "an external agent"
@@ -36,6 +36,14 @@ MAX_PARAGRAPHS = 8
 MAX_THEMES = 5
 MAX_WATCHING = 5
 MAX_PROBLEMS = 40
+MAX_HEADLINE_CHARS = 300
+MAX_STANDFIRST_CHARS = 600
+MAX_PARAGRAPH_CHARS = 3000
+MAX_THEME_HEADING_CHARS = 200
+MAX_THEME_SUMMARY_CHARS = 1500
+MAX_THEME_STORY_IDS = 30
+MAX_WATCHING_CHARS = 500
+MAX_INGEST_BYTES = 256 * 1024
 
 COMMANDS = frozenset({"fetch-weekly", "ingest-weekly"})
 
@@ -206,6 +214,10 @@ class NarrativeTheme:
         summary = _clean_text(d.get("summary"))
         if not heading or not summary:
             raise ValueError("theme heading and summary must be non-empty")
+        if len(heading) > MAX_THEME_HEADING_CHARS:
+            raise ValueError(f"theme heading exceeds {MAX_THEME_HEADING_CHARS} characters")
+        if len(summary) > MAX_THEME_SUMMARY_CHARS:
+            raise ValueError(f"theme summary exceeds {MAX_THEME_SUMMARY_CHARS} characters")
         raw_ids = d.get("story_ids", [])
         if not isinstance(raw_ids, list) or not all(isinstance(x, str) for x in raw_ids):
             raise TypeError("theme story_ids must be a list of strings")
@@ -216,6 +228,8 @@ class NarrativeTheme:
             if cleaned and cleaned not in seen:
                 seen.add(cleaned)
                 ids.append(cleaned)
+        if len(ids) > MAX_THEME_STORY_IDS:
+            raise ValueError(f"theme story_ids exceeds {MAX_THEME_STORY_IDS} items")
         return cls(heading=heading, summary=summary, story_ids=tuple(ids))
 
 
@@ -260,20 +274,32 @@ class WeeklyNarrative:
         standfirst = _clean_text(d.get("standfirst"))
         if not headline or not standfirst:
             raise ValueError("narrative headline and standfirst are required")
+        if len(headline) > MAX_HEADLINE_CHARS:
+            raise ValueError(f"narrative headline exceeds {MAX_HEADLINE_CHARS} characters")
+        if len(standfirst) > MAX_STANDFIRST_CHARS:
+            raise ValueError(f"narrative standfirst exceeds {MAX_STANDFIRST_CHARS} characters")
         raw_paras = d.get("paragraphs")
         if not isinstance(raw_paras, list):
             raise TypeError("paragraphs must be a list")
         paragraphs = tuple(p for p in (_clean_text(x) for x in raw_paras) if p)
-        if not paragraphs:
-            raise ValueError("narrative requires at least one paragraph")
+        if not 1 <= len(paragraphs) <= MAX_PARAGRAPHS:
+            raise ValueError(f"narrative requires 1 to {MAX_PARAGRAPHS} paragraphs")
+        if any(len(p) > MAX_PARAGRAPH_CHARS for p in paragraphs):
+            raise ValueError(f"narrative paragraph exceeds {MAX_PARAGRAPH_CHARS} characters")
         raw_themes = d.get("themes") or []
         if not isinstance(raw_themes, list):
             raise TypeError("themes must be a list")
+        if len(raw_themes) > MAX_THEMES:
+            raise ValueError(f"narrative exceeds {MAX_THEMES} themes")
         themes = tuple(NarrativeTheme.from_dict(t) for t in raw_themes)
         raw_watching = d.get("watching") or []
         if not isinstance(raw_watching, list) or not all(isinstance(x, str) for x in raw_watching):
             raise TypeError("watching must be a list of strings")
         watching = tuple(w for w in (_clean_text(x) for x in raw_watching) if w)
+        if len(watching) > MAX_WATCHING:
+            raise ValueError(f"narrative exceeds {MAX_WATCHING} watching items")
+        if any(len(w) > MAX_WATCHING_CHARS for w in watching):
+            raise ValueError(f"narrative watching item exceeds {MAX_WATCHING_CHARS} characters")
         monday, sunday = bounds
         start_date = str(d.get("start_date") or monday.isoformat())
         end_date = str(d.get("end_date") or sunday.isoformat())
@@ -340,9 +366,17 @@ def iso_week_for_date(d: date) -> str:
     return f"{iso_year:04d}-W{iso_week:02d}"
 
 
+def _in_tz(now: datetime | None, tz: ZoneInfo) -> datetime:
+    if now is None:
+        return datetime.now(tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
+
+
 def current_week(tz: ZoneInfo, now: datetime | None = None) -> str:
     """Current ISO week identifier in `tz`."""
-    local_day = (now or datetime.now(tz)).astimezone(tz).date()
+    local_day = _in_tz(now, tz).date()
     return iso_week_for_date(local_day)
 
 
@@ -480,7 +514,7 @@ def save_narrative(store: Store, narrative: WeeklyNarrative) -> Path:
     path = narrative_path(store, narrative.week)
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(store.root / ".weekly.lock"):
-        _write(path, json.dumps(narrative.to_dict(), ensure_ascii=False, indent=1))
+        atomic_write_text(path, json.dumps(narrative.to_dict(), ensure_ascii=False, indent=1))
     return path
 
 
@@ -488,7 +522,7 @@ def save_pending_weekly(store: Store, pending: dict) -> None:
     path = pending_weekly_path(store)
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(store.root / ".weekly-pending.lock"):
-        _write(path, json.dumps(pending, ensure_ascii=False, indent=1))
+        atomic_write_text(path, json.dumps(pending, ensure_ascii=False, indent=1))
 
 
 def load_pending_weekly(store: Store) -> dict:
@@ -508,22 +542,45 @@ def load_pending_weekly(store: Store) -> dict:
     return raw
 
 
-def clear_pending_weekly(store: Store) -> None:
+def clear_pending_weekly(store: Store, expected_fetch_id: str = "") -> None:
+    path = pending_weekly_path(store)
     with file_lock(store.root / ".weekly-pending.lock"):
-        pending_weekly_path(store).unlink(missing_ok=True)
+        if expected_fetch_id:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                log.warning("Not clearing %s: could not verify fetch_id (%s)", path, exc)
+                return
+            if not isinstance(raw, dict) or str(raw.get("fetch_id") or "") != expected_fetch_id:
+                return
+        path.unlink(missing_ok=True)
 
 
 # --- Automatic weekly compilation ---
 
 
 def _load_week_briefs(store: Store, monday: date, sunday: date) -> list[Brief]:
-    start_s, end_s = monday.isoformat(), sunday.isoformat()
     briefs: list[Brief] = []
-    for day_str in store.dates():
-        if start_s <= day_str <= end_s:
-            b = store.load(day_str)
-            if b is not None:
-                briefs.append(b)
+    for offset in range(7):
+        day_str = (monday + timedelta(days=offset)).isoformat()
+        b = store.load(day_str)
+        if b is not None:
+            if b.date != day_str:
+                b = Brief(
+                    date=day_str,
+                    issued=b.issued,
+                    window_start=b.window_start,
+                    window_end=b.window_end,
+                    candidates=b.candidates,
+                    stories=b.stories,
+                    lines=b.lines,
+                    reads=b.reads,
+                    writer=b.writer,
+                    failures=b.failures,
+                )
+            briefs.append(b)
     return briefs
 
 
@@ -555,37 +612,51 @@ def compile_week(store: Store, week_id: str) -> WeeklyEdition | None:
         )
     )
 
-    seen_story_ids: set[str] = set()
-    seen_story_urls: set[str] = set()
+    seen_story_ids: dict[str, WeeklyStory] = {}
+    seen_story_urls: dict[str, WeeklyStory] = {}
+    story_also_urls: dict[int, set[str]] = {}
     all_stories: list[WeeklyStory] = []
+
+    def _merge_also(target: WeeklyStory, target_curl: str, candidates_also: list[Also]) -> None:
+        seen_urls = story_also_urls.setdefault(id(target), set())
+        for a in candidates_also:
+            if a.access == feeds.PAYWALLED:
+                continue
+            a_curl = _canonical_url(a.url)
+            if not a_curl or a_curl == target_curl or a_curl in seen_urls:
+                continue
+            seen_urls.add(a_curl)
+            target.also.append(a)
+
     for b_date, pos, s in raw_stories:
         sid = (s.id or "").strip()
         curl = _canonical_url(s.url)
-        if (sid and sid in seen_story_ids) or (curl and curl in seen_story_urls):
+        existing = (seen_story_ids.get(sid) if sid else None) or (seen_story_urls.get(curl) if curl else None)
+        if existing is not None:
+            _merge_also(existing, _canonical_url(existing.url), s.also)
             continue
-        if sid:
-            seen_story_ids.add(sid)
-        if curl:
-            seen_story_urls.add(curl)
-        readable_also = [a for a in s.also if a.access != feeds.PAYWALLED]
-        all_stories.append(
-            WeeklyStory(
-                id=s.id,
-                brief_date=b_date,
-                pos=pos,
-                url=s.url,
-                headline=s.headline,
-                summary=s.summary,
-                weight=s.weight,
-                topics=list(s.topics),
-                place=s.place,
-                published=s.published,
-                also=readable_also,
-                source=s.source,
-                access=s.access,
-                via=s.via,
-            )
+        item = WeeklyStory(
+            id=s.id,
+            brief_date=b_date,
+            pos=pos,
+            url=s.url,
+            headline=s.headline,
+            summary=s.summary,
+            weight=s.weight,
+            topics=list(s.topics),
+            place=s.place,
+            published=s.published,
+            also=[],
+            source=s.source,
+            access=s.access,
+            via=s.via,
         )
+        _merge_also(item, curl, s.also)
+        all_stories.append(item)
+        if sid:
+            seen_story_ids[sid] = item
+        if curl:
+            seen_story_urls[curl] = item
 
     top_stories = [s for s in all_stories if s.weight >= 4]
 
@@ -785,13 +856,15 @@ def weekly_problems(data: object, valid_story_ids: set[str]) -> list[str]:
             hint = ": use [] when there are none" if key in {"themes", "watching"} else ""
             out.append(f"{key!r} is missing{hint}")
 
-    for key in ("headline", "standfirst"):
+    for key, cap in (("headline", MAX_HEADLINE_CHARS), ("standfirst", MAX_STANDFIRST_CHARS)):
         if key in data:
             val = data[key]
             if not isinstance(val, str):
                 out.append(f"{key} must be a string, not {_kind(val)}")
             elif not val.strip():
                 out.append(f"{key} is empty")
+            elif len(_clean_text(val)) > cap:
+                out.append(f"{key} exceeds {cap} characters")
 
     if "paragraphs" in data:
         paras = data["paragraphs"]
@@ -805,6 +878,8 @@ def weekly_problems(data: object, valid_story_ids: set[str]) -> list[str]:
                     out.append(f"paragraphs[{i}] must be a string, not {_kind(p)}")
                 elif not p.strip():
                     out.append(f"paragraphs[{i}] is empty")
+                elif len(_clean_text(p)) > MAX_PARAGRAPH_CHARS:
+                    out.append(f"paragraphs[{i}] exceeds {MAX_PARAGRAPH_CHARS} characters")
 
     if "themes" in data:
         themes = data["themes"]
@@ -824,17 +899,21 @@ def weekly_problems(data: object, valid_story_ids: set[str]) -> list[str]:
                         out.append(f"{at} has no {k!r}")
                 for k in sorted(item.keys() - set(theme_spec["properties"])):
                     out.append(f"{at} has an unknown key {k!r}")
-                for k in ("heading", "summary"):
+                for k, cap in (("heading", MAX_THEME_HEADING_CHARS), ("summary", MAX_THEME_SUMMARY_CHARS)):
                     if k in item:
                         if not isinstance(item[k], str):
                             out.append(f"{at}.{k} must be a string, not {_kind(item[k])}")
                         elif not item[k].strip():
                             out.append(f"{at}.{k} is empty")
+                        elif len(_clean_text(item[k])) > cap:
+                            out.append(f"{at}.{k} exceeds {cap} characters")
                 if "story_ids" in item:
                     sids = item["story_ids"]
                     if not isinstance(sids, list):
                         out.append(f"{at}.story_ids must be a list of strings, not {_kind(sids)}")
                     else:
+                        if len(sids) > MAX_THEME_STORY_IDS:
+                            out.append(f"{at}.story_ids holds {len(sids)} items; at most {MAX_THEME_STORY_IDS}")
                         seen_in_theme: set[str] = set()
                         for j, sid in enumerate(sids):
                             if not isinstance(sid, str):
@@ -858,6 +937,8 @@ def weekly_problems(data: object, valid_story_ids: set[str]) -> list[str]:
                     out.append(f"watching[{i}] must be a string, not {_kind(w)}")
                 elif not w.strip():
                     out.append(f"watching[{i}] is empty")
+                elif len(_clean_text(w)) > MAX_WATCHING_CHARS:
+                    out.append(f"watching[{i}] exceeds {MAX_WATCHING_CHARS} characters")
 
     return out
 
@@ -890,7 +971,7 @@ def fetch_weekly(
     skip_if_exists: bool = False,
 ) -> dict:
     """Compile the week's briefs, save weekly-pending.json, and return the agent payload."""
-    now = (now or datetime.now(cfg.tz)).astimezone(cfg.tz)
+    now = _in_tz(now, cfg.tz)
     week_id, edition = _resolve_target_week(store, cfg.tz, week=week, now=now)
 
     if skip_if_exists and load_narrative(store, week_id) is not None:
@@ -1000,11 +1081,22 @@ def ingest_weekly(
     pending = load_pending_weekly(store)
     _check_weekly_fetch_id(pending, fetch_id)
 
-    target_week = week or str(pending["week"])
+    pending_week = str(pending["week"])
+    if week and week != pending_week:
+        raise InvalidWeekly(
+            [
+                f"week mismatch: --week {week!r} does not match weekly-pending.json week {pending_week!r} "
+                "(run `python -m brief fetch-weekly --week ...` for that week first)"
+            ]
+        )
+    target_week = pending_week
     bounds = parse_week(target_week)
     if bounds is None:
         raise InvalidWeekly([f"not a valid ISO week as YYYY-Www: {target_week!r}"])
     monday, sunday = bounds
+
+    if isinstance(text, str) and len(text.encode("utf-8")) > MAX_INGEST_BYTES:
+        raise InvalidWeekly([f"the answer exceeds the maximum size of {MAX_INGEST_BYTES} bytes"])
 
     try:
         data = external.parse(text)
@@ -1017,7 +1109,7 @@ def ingest_weekly(
         raise InvalidWeekly(found)
     assert isinstance(data, dict)
 
-    now = (now or datetime.now(cfg.tz)).astimezone(cfg.tz)
+    now = _in_tz(now, cfg.tz)
     clean_writer = " ".join(writer.split())[:80] or DEFAULT_WRITER
     themes = tuple(
         NarrativeTheme(
@@ -1044,7 +1136,7 @@ def ingest_weekly(
         return narrative
 
     save_narrative(store, narrative)
-    clear_pending_weekly(store)
+    clear_pending_weekly(store, expected_fetch_id=str(pending.get("fetch_id") or ""))
     log.info("saved weekly narrative %s by %s", narrative.week, narrative.writer)
     return narrative
 
@@ -1652,7 +1744,12 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     )
     iw.add_argument("--input", metavar="PATH", help="read the answer from here instead of stdin")
     iw.add_argument("--model", default="", metavar="LABEL", help="who wrote it, for the footer (e.g. claude)")
-    iw.add_argument("--week", type=_week_arg, metavar="YYYY-Www", help="override ISO week; defaults to fetch-weekly's week")
+    iw.add_argument(
+        "--week",
+        type=_week_arg,
+        metavar="YYYY-Www",
+        help="require weekly-pending.json to match this ISO week; exit 2 if it differs",
+    )
     iw.add_argument(
         "--fetch-id",
         default="",
@@ -1696,9 +1793,11 @@ def _cli_fetch_weekly(cfg: Config, store: Store, args: argparse.Namespace) -> in
 def _cli_ingest_weekly(cfg: Config, store: Store, args: argparse.Namespace) -> int:
     pending_path = pending_weekly_path(store)
     try:
-        pending = load_pending_weekly(store)
-        _check_weekly_fetch_id(pending, args.fetch_id)
-        text = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
+        if args.input:
+            with open(args.input, "r", encoding="utf-8") as fh:
+                text = fh.read(MAX_INGEST_BYTES + 1)
+        else:
+            text = sys.stdin.read(MAX_INGEST_BYTES + 1)
         narrative = ingest_weekly(
             cfg,
             store,
@@ -1725,7 +1824,7 @@ def _cli_ingest_weekly(cfg: Config, store: Store, args: argparse.Namespace) -> i
             print(f"- {p}", file=sys.stderr)
         _print_json({"ok": False, "errors": shown, "pending": str(pending_path)})
         return 2
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         print(f"Can't read the weekly answer: {exc}", file=sys.stderr)
         _print_json({"ok": False, "errors": [f"can't read the weekly answer: {exc}"]})
         return 1
