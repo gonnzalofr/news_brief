@@ -128,6 +128,8 @@ a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visibl
 .save-btn[aria-pressed="true"], .read-btn[aria-pressed="true"] {{ color: var(--accent); }}
 .save-btn[aria-pressed="true"] svg {{ fill: currentColor; }}
 .sub .save-btn {{ margin-left: 8px; }}
+.actions {{ flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }}
+.actions:not(:has(> :not([hidden]))) {{ display: none; }}
 .save-status {{ font-style: italic; font-size: var(--s-meta); color: var(--muted); margin: 0 0 16px; }}
 .save-status[hidden] {{ display: none; }}
 .save-status[data-error="true"] {{ color: var(--accent); }}
@@ -572,11 +574,23 @@ READER_JS = """
     const headline = (btn.getAttribute("aria-label") || "").replace(/^Mark as (?:un)?read:\\s*/, "");
     syncRead(btn, art, headline, read.has(id));
     btn.hidden = false;
-    btn.addEventListener("click", () => {
-      const next = !read.has(id);
+    const setRead = next => {
       if (next) read.add(id); else read.delete(id);
       syncRead(btn, art, headline, next);
       try { read.size ? localStorage.setItem(READ_KEY, JSON.stringify([...read])) : localStorage.removeItem(READ_KEY); } catch (e) {}
+    };
+    btn.addEventListener("click", () => setRead(!read.has(id)));
+    // Opening a story's article marks it read (never the reverse; the button still toggles).
+    art.addEventListener("click", ev => {
+      const a = ev.target.closest("a[href]");
+      if (!a || !art.contains(a) || (a.getAttribute("href") || "").startsWith("#")) return;
+      if (!read.has(id)) setRead(true);
+    });
+    art.addEventListener("auxclick", ev => {
+      if (ev.button !== 1) return;
+      const a = ev.target.closest("a[href]");
+      if (!a || !art.contains(a) || (a.getAttribute("href") || "").startsWith("#")) return;
+      if (!read.has(id)) setRead(true);
     });
   }
   let activeTopic = "", activeLabel = "", highOnly = false;
@@ -1006,7 +1020,7 @@ def brief_page(
         meta = ", ".join(x for x in (lead.topics[0] if lead.topics else "", lead.place) if x)
         meta = f"{e(meta)} · " if meta else ""
         lead_save = _save_btn(lead.id, lead.url, lead.headline, lead.summary, lead.source, lead.via, b.date, "story", lead.topics)
-        lead_actions = f"{lead_save}{_read_btn(lead)}"
+        lead_actions = f'<div class="actions">{lead_save}{_read_btn(lead)}</div>'
         body += (
             f'<article class="lead" id="s1" data-story data-weight="{lead.weight}">'
             f'<div class="top">{meter(lead.weight, True)}'
@@ -1020,7 +1034,7 @@ def brief_page(
             when_html = _time(s.published, tz)
             where = f"{e(s.place)} · {when_html}" if s.place else when_html
             story_save = _save_btn(s.id, s.url, s.headline, s.summary, s.source, s.via, b.date, "story", s.topics)
-            story_actions = f"{story_save}{_read_btn(s)}"
+            story_actions = f'<div class="actions">{story_save}{_read_btn(s)}</div>'
             rows.append(
                 f'<article class="item" id="s{i + 1}" data-story data-weight="{s.weight}">'
                 f'<div class="no"><span>#{i + 1:02d}</span>{meter(s.weight)}</div>'
