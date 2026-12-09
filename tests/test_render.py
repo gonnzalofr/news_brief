@@ -257,6 +257,17 @@ class ReaderUxTest(unittest.TestCase):
         self.assertIn('data-brief-date="2026-11-23"', page)
         self.assertIn("brief-read:", page)
 
+    def test_save_and_read_buttons_share_their_own_actions_row_and_links_mark_read(self):
+        page = render.brief_page(_sample_brief(), TZ)
+        self.assertEqual(page.count('<div class="actions">'), 2)
+        for art in re.findall(r'<article class="(?:lead|item)"[^>]*>.*?</article>', page, re.S):
+            actions = re.search(r'<div class="actions">(.*?)</div>', art, re.S).group(1)
+            self.assertIn('class="save-btn"', actions)
+            self.assertIn('class="read-btn"', actions)
+        self.assertRegex(render.CSS, r"\.actions \{[^}]*flex-basis: 100%")
+        self.assertIn('art.addEventListener("click"', render.READER_JS)
+        self.assertIn('startsWith("#")', render.READER_JS)
+
     def test_white_cube_removed_and_replaced_by_labelled_read_btn_in_rel(self):
         page = render.brief_page(_sample_brief(), TZ)
 

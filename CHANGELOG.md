@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 (9 Dec 2026)
+
+Reading marks follow what you open.
+
+- Opening a story's article (a click or middle-click on its headline or an "Also reported by" link) now marks it read. `Mark read` still toggles, and following a link never marks a story unread. In-page `#` links do not count.
+- `Save` and `Mark read` now always sit together on their own line under the story's topics and "Also here" links, in a new `.actions` row that hides itself when both buttons are hidden.
+
 ## 0.6.0 (4 Dec 2026)
 
 Search and topics, feeds, the Sunday weekly edition, a synced reading list, morning audio briefings, and a comprehensive security, reliability, and editorial UX hardening pass.

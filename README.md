@@ -220,7 +220,7 @@ for the phone's home screen. `python3 tools/icons.py` draws them all from the sa
 
 ## Deployment
 
-`deploy/compose.yaml` runs the image (`ghcr.io/gonnzalofr/news-brief:0.6.0`) with a read-only
+`deploy/compose.yaml` runs the image (`ghcr.io/gonnzalofr/news-brief:0.6.1`) with a read-only
 root filesystem, `cap_drop: [ALL]`, `no-new-privileges:true`, a 32 MiB `/tmp` tmpfs, 256 MiB
 memory cap, 128 PID cap, port `4960` on loopback only, and a persistent volume mounted at
 `/data`. Put `.env` (copied from `.env.example`, `chmod 600`) beside it. See `AGENTS.md` for the

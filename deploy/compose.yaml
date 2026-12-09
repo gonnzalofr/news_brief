@@ -15,7 +15,7 @@ name: news-brief
 
 services:
   news-brief:
-    image: ghcr.io/gonnzalofr/news-brief:0.6.0
+    image: ghcr.io/gonnzalofr/news-brief:0.6.1
     container_name: news-brief
     restart: unless-stopped
     init: true

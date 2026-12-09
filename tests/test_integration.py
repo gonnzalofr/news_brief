@@ -304,17 +304,17 @@ class Wave1ShimRemovalAndReleaseMetadataTest(unittest.TestCase):
         self.assertFalse(hasattr(external, "_clear_pending_if_matching"))
         self.assertFalse(hasattr(server, "_format_brief_markdown"))
 
-    def test_version_and_compose_tag_match_0_6_0(self):
+    def test_version_and_compose_tag_match_0_6_1(self):
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "0.6.0")
+        self.assertEqual(version, "0.6.1")
         compose_path = ROOT / "deploy" / "compose.yaml"
         if compose_path.exists():
             compose = compose_path.read_text(encoding="utf-8")
-            self.assertIn("image: ghcr.io/gonnzalofr/news-brief:0.6.0", compose)
+            self.assertIn("image: ghcr.io/gonnzalofr/news-brief:0.6.1", compose)
         changelog_path = ROOT / "CHANGELOG.md"
         if changelog_path.exists():
             changelog = changelog_path.read_text(encoding="utf-8")
-            self.assertIn("## 0.6.0", changelog)
+            self.assertIn("## 0.6.1", changelog)
 
 
 class TtsAutoHookTest(unittest.TestCase):
